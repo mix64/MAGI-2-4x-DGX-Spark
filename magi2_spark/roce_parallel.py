@@ -366,12 +366,13 @@ class RoCEParallelGroup:
                 len_t.fill_(len(data))
             dist.broadcast(len_t, src=0)
             n = int(len_t.item())
+            if n == 0:
+                return b""
             if self.rank == 0:
                 buf = torch.frombuffer(bytearray(data), dtype=torch.uint8).to(device)
             else:
                 buf = torch.empty(n, dtype=torch.uint8, device=device)
-            if n > 0:
-                dist.broadcast(buf, src=0)
+            dist.broadcast(buf, src=0)
             return data if self.rank == 0 else bytes(buf.cpu().numpy().tobytes())
 
         # SparkRing path: Step 1: 8-byte length header

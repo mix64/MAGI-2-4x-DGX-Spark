@@ -52,7 +52,7 @@ def main() -> None:
     device = torch.device("cuda:0")
     torch.cuda.set_per_process_memory_fraction(0.85, device)
 
-    data = torch.load(args.latents, map_location="cpu", weights_only=False)
+    data = torch.load(args.latents, map_location="cpu", weights_only=True)
     video_latent = data["video"]
     audio_latent = data["audio"]
     fps = float(data["meta"]["fps"])

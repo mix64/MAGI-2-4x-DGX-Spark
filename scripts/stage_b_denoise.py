@@ -85,6 +85,13 @@ def main() -> None:
 
     t0 = time.perf_counter()
     pg = RoCEParallelGroup(rank=rank, master_addr=master, master_port=port)
+    try:
+        _run_stage_b(args, cfg, ec, attn_cfg, pg, rank, device, t0)
+    finally:
+        pg.close()
+
+
+def _run_stage_b(args, cfg, ec, attn_cfg, pg, rank: int, device: torch.device, t0: float) -> None:
     if rank == 0:
         print(
             f"[Stage B] Comm ready (comm={pg.backend}) | attn={attn_cfg.backend} solver={args.solver} "
@@ -97,7 +104,7 @@ def main() -> None:
         raise FileNotFoundError(f"Stage A condition file not found on rank 0: {args.cond}")
     raw_cond = Path(args.cond).read_bytes() if rank == 0 else None
     raw_cond = pg.broadcast_bytes_from_rank0(raw_cond, device)
-    cond = torch.load(io.BytesIO(raw_cond), map_location="cpu", weights_only=False)
+    cond = torch.load(io.BytesIO(raw_cond), map_location="cpu", weights_only=True)
     del raw_cond
     meta = cond["meta"]
 
@@ -235,7 +242,6 @@ def main() -> None:
         print(f"[Stage B] Saved latents to {out_path}", flush=True)
 
     pg.barrier()
-    pg.close()
 
 
 if __name__ == "__main__":

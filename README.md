@@ -3,7 +3,7 @@
 Quantization and 4-node memory-resident inference recipe for running **Sand AI MAGI-2 (482B)** with synchronized video + 44.1 kHz stereo audio on **4× NVIDIA DGX Spark** (GB10, `sm_121a`, 128 GB unified memory per node).
 
 > **Model Weights:** Pre-quantized checkpoint available on Hugging Face at [`alpha-x-ai/MAGI-2-EXL3-6.13bpw`](https://huggingface.co/alpha-x-ai/MAGI-2-EXL3-6.13bpw).
-> **Use restrictions:** Parts of this repository are adapted from [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2) and are subject to the [MAGI Model Community License Agreement v1.0](LICENSE-MAGI) (non-commercial use only; commercial use including internal evaluation by for-profit organizations requires a separate written license from Sand AI; all use is subject to Annex 1 Acceptable Use Policy). Unofficial project, not affiliated with or endorsed by Sand AI.
+> **Use restrictions:** Parts of this repository are adapted from [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2) and are subject to the [MAGI Model Community License Agreement v1.0](LICENSE-MAGI) (non-commercial use only; commercial use including internal evaluation by for-profit organizations requires a separate written license from Sand AI; using the model or its outputs to train, fine-tune, or distill other AI models requires prior written authorization, except non-commercial derivatives based on MAGI-2; all use is subject to Annex 1 Acceptable Use Policy). Unofficial project, not affiliated with or endorsed by Sand AI.
 
 ---
 
@@ -89,18 +89,21 @@ Place this repository at the **same filesystem path** on all 4 nodes with passwo
 1. **Tested software stack (DiT venv, e.g., `./.venv-dit`)**:
    - Python 3.12, PyTorch `2.14.1+cu130`, Triton `3.8.0`, `safetensors`, `diffusers`, `einops`, `pydantic`, `imageio[ffmpeg]`, `soundfile`
    - [ExLlamaV3 (`turboderp-org/exllamav3`)](https://github.com/turboderp-org/exllamav3) built for `sm_121a`
-   - [SageAttention 2++ (`thu-ml/SageAttention` v2.2.0)](https://github.com/thu-ml/SageAttention) built for `sm_121a` (required for default `sage2++`; on PyTorch 2.14 headers, switch `-std=c++17` to `-std=c++20`):
+   - [SageAttention 2++ (`thu-ml/SageAttention`)](https://github.com/thu-ml/SageAttention) built for `sm_121a` from a `sm121`-enabled commit (commit [`eed55afe`](https://github.com/thu-ml/SageAttention/commit/eed55afe8c3213a2e32a7d6aec150fd79d6e49f5) or later — note that tag `v2.2.0` predates `sm121` support; on PyTorch 2.14 headers, switch `-std=c++17` to `-std=c++20`):
      ```bash
+     git clone https://github.com/thu-ml/SageAttention && cd SageAttention
+     git checkout eed55afe8c3213a2e32a7d6aec150fd79d6e49f5
      sed -i 's/-std=c++17/-std=c++20/g' setup.py
      TORCH_CUDA_ARCH_LIST=12.1 EXT_PARALLEL=4 NVCC_APPEND_FLAGS="--threads 8" MAX_JOBS=8 \
-       "$DIT_PY" -m pip wheel --no-build-isolation --no-deps -w wheels .
+       ../.venv-dit/bin/python -m pip wheel --no-build-isolation --no-deps -w wheels .
+     ../.venv-dit/bin/python -m pip install --no-deps wheels/sageattention-*.whl
      ```
    - [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2) cloned to `$MAGI2_SRC` (e.g., `./third_party/MAGI-2`)
 2. **Collective communication backend**:
    - **Default (`nccl`)**: Uses standard PyTorch `torch.distributed` (NCCL) out of the box when `SPARK_RING_DIR` is unset.
    - **Optional (`spark_ring`)**: On switchless 200GbE DGX Spark clusters, point `SPARK_RING_DIR` to an external `native.SparkRing` (`libibverbs`) module to enable zero-copy RoCE ring collectives (`all_gather`, `all_to_all`, `barrier`, `broadcast_from_rank0`) and overlapped RDMA pipelining.
 3. **Isolated Text Encoder venv (rank 0 only, e.g., `./.venv-te`)**:
-   - Matches upstream `MAGI-2`'s `TRANSFORMERS_VERSION` (`transformers==5.17.0`), `huggingface-hub>=1.5,<2.0`, `httpx`, `soundfile`, `imageio[ffmpeg]`.
+   - PyTorch `2.14.1+cu130`, `transformers==5.17.0` (matches upstream `MAGI-2`'s `TRANSFORMERS_VERSION`), `huggingface-hub>=1.5,<2.0`, `safetensors`, `diffusers`, `einops`, `pydantic`, `httpx`, `pillow`, `soundfile`, `imageio[ffmpeg]`.
 4. **Download model weights**:
    ```bash
    pip install huggingface_hub
@@ -183,5 +186,5 @@ MAGI2_ATTN_BACKEND=sage2++ MAGI2_SOLVER=ab2 MAGI2_STEPS=10 bash scripts/run_magi
 ## License & Acknowledgements
 
 - **Original code in this repository** (quantization scripts, communication wrapper, attention dispatcher, configs, benchmarks, documentation, and original Triton kernels) is licensed under the **Apache License 2.0** (see [LICENSE](LICENSE)).
-- **Files containing portions adapted from [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2)** (marked with `Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved. Modified.` in the headers of `magi2_spark/model.py`, `magi2_spark/chunked_ops.py`, `magi2_spark/exl3_moe.py`, `scripts/stage_a_encode.py`, `scripts/stage_b_denoise.py`, `scripts/stage_c_decode.py`) remain governed by the **[MAGI Model Community License Agreement v1.0](LICENSE-MAGI)** (see also [NOTICE](NOTICE)) with respect to all adapted portions — non-commercial use only; commercial use (including internal evaluation by for-profit organizations) requires a separate written license from Sand AI (`opensource@sand.ai`); all use is subject to Annex 1 (Acceptable Use Policy).
+- **Files containing portions adapted from [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2)** (marked with `Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved. Modified.` in the headers of `magi2_spark/model.py`, `magi2_spark/chunked_ops.py`, `magi2_spark/exl3_moe.py`, `scripts/stage_a_encode.py`, `scripts/stage_b_denoise.py`, `scripts/stage_c_decode.py`) remain governed by the **[MAGI Model Community License Agreement v1.0](LICENSE-MAGI)** (see also [NOTICE](NOTICE)) with respect to all adapted portions — non-commercial use only; commercial use (including internal evaluation by for-profit organizations) requires a separate written license from Sand AI (`opensource@sand.ai`); using the model or its outputs to develop, train, fine-tune, or distill other AI models is prohibited without prior written authorization (except non-commercial derivatives based on MAGI-2 weights); all use is subject to Annex 1 (Acceptable Use Policy).
 - Built with [ExLlamaV3](https://github.com/turboderp-org/exllamav3) and [SageAttention 2++](https://github.com/thu-ml/SageAttention).

@@ -99,7 +99,7 @@ EXTRA_B=""
 [[ -n "$STEPS" ]] && EXTRA_B="--steps $(printf '%q' "$STEPS")"
 
 mkdir -p "$WORK_DIR"
-RUN_ID="$(date +%Y%m%d_%H%M%S)_s${SEED}"
+RUN_ID="$(date +%Y%m%d_%H%M%S)_$$_s${SEED}"
 COND_PT="${WORK_DIR}/cond_${RUN_ID}.pt"
 LATENT_PT="${WORK_DIR}/latent_${RUN_ID}.pt"
 

@@ -115,16 +115,21 @@ class UMASafeJointTextEncoder(JointTextEncoder):
         for k, shard in weight_map.items():
             by_shard.setdefault(shard, []).append(k)
 
-        param_set = set(dict(model.named_parameters()).keys())
+        param_shapes = {name: p.shape for name, p in model.named_parameters()}
         dev_str = str(self.device)
         loaded = 0
         for shard_name, keys in by_shard.items():
             with safe_open(str(root / shard_name), framework="pt", device=dev_str) as f:
                 for raw_k in keys:
                     rel_k = raw_k[6:] if raw_k.startswith("model.") else raw_k
-                    if rel_k not in param_set:
+                    expected_shape = param_shapes.get(rel_k)
+                    if expected_shape is None:
                         continue
                     t = f.get_tensor(raw_k)
+                    if t.shape != expected_shape:
+                        raise RuntimeError(
+                            f"Shape mismatch for Qwen3.5-27B tensor {rel_k!r}: got {tuple(t.shape)}, expected {tuple(expected_shape)}"
+                        )
                     if t.dtype != torch.bfloat16:
                         t = t.to(dtype=torch.bfloat16)
                     parts = rel_k.split(".")
@@ -138,8 +143,8 @@ class UMASafeJointTextEncoder(JointTextEncoder):
         for name, p in list(model.named_parameters()) + list(model.named_buffers()):
             if p.is_meta:
                 raise RuntimeError(f"Qwen3.5-27B tensor {name!r} remained on meta device after fast load")
-        if loaded != len(param_set):
-            raise RuntimeError(f"Expected {len(param_set)} params, loaded {loaded}")
+        if loaded != len(param_shapes):
+            raise RuntimeError(f"Expected {len(param_shapes)} params, loaded {loaded}")
         return model
 
 
