@@ -519,6 +519,11 @@ class SparkMagi2Transformer(nn.Module):
             # Fast per-rank local NVMe layout (~9.2 GiB packed dense+F32+adapters)
             with safe_open(str(prepacked_dense), framework="pt", device=dev_str) as f:
                 meta = f.metadata() or {}
+                if meta.get("rank") != str(rank) or meta.get("world_size") != str(ws):
+                    raise RuntimeError(
+                        f"Metadata mismatch in {prepacked_dense.name}: "
+                        f"got rank={meta.get('rank')}, world_size={meta.get('world_size')}; expected {rank}/{ws}"
+                    )
                 shard_metas = json.loads(meta["layer_shards_json"])
                 all_keys = list(f.keys())
 
@@ -562,7 +567,7 @@ class SparkMagi2Transformer(nn.Module):
                         assert rw is not None and rb is not None, f"Missing router in layer {L}"
                         routers[L] = (rw, rb)
                     packed_u8 = f.get_tensor(f"packed_shard.layer_{L:02d}")
-                    self.layer_shards.append(LayerWeightShard.from_prepacked(packed_u8, shard_metas[str(L)]))
+                    self.layer_shards.append(LayerWeightShard.from_prepacked(packed_u8, shard_metas[str(L)], world_size=ws))
         elif rba_non_moe.is_file():
             # Direct load from unsplit DAGroup-PKU/RBA-MAGI-2-NVFP4 (37 shards)
             with safe_open(str(rba_non_moe), framework="pt", device=dev_str) as f:
@@ -638,6 +643,16 @@ class SparkMagi2Transformer(nn.Module):
             rba_moe = ckpt_dir / f"model-{L:05d}-of-00037.safetensors"
             if local_moe.is_file():
                 with safe_open(str(local_moe), framework="pt", device=dev_str) as f:
+                    meta = f.metadata() or {}
+                    expected_meta = {
+                        "layer": str(L),
+                        "rank": str(rank),
+                        "world_size": str(ws),
+                        "format": "rba_sm120_nvfp4_v1",
+                    }
+                    mismatches = {k: (meta.get(k), v) for k, v in expected_meta.items() if meta.get(k) != v}
+                    if mismatches:
+                        raise RuntimeError(f"Metadata mismatch in {local_moe.name}: {mismatches}")
                     moe.load_nvfp4_weights(
                         router_weight_local=rw_loc,
                         router_bias_local=rb_loc,

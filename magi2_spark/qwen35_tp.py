@@ -163,7 +163,7 @@ def build_tp_qwen35_config(orig_cfg, world_size: int = 4):
 
 
 class TP4JointTextEncoder(JointTextEncoder):
-    """4-node Tensor-Parallel Qwen3.5-27B text+media encoder (~12.8 GiB/rank, BF16 exact)."""
+    """4-node Tensor-Parallel Qwen3.5-27B text+media encoder (~12.9 GiB/rank, BF16 weights)."""
 
     def __init__(self, model_path: str, parallel_group, device: torch.device | str) -> None:
         from transformers import AutoConfig, AutoProcessor, Qwen3_5Model
@@ -232,6 +232,13 @@ class TP4JointTextEncoder(JointTextEncoder):
 
         if presharded.is_file():
             with safe_open(str(presharded), framework="pt", device=dev_str) as f:
+                meta = f.metadata() or {}
+                if meta.get("rank") != str(self.rank) or meta.get("world_size") != str(self.world_size):
+                    raise RuntimeError(
+                        f"Metadata mismatch in {presharded.name}: "
+                        f"got rank={meta.get('rank')}, world_size={meta.get('world_size')}; "
+                        f"expected {self.rank}/{self.world_size}"
+                    )
                 for rel_k in f.keys():
                     if rel_k not in expected_params:
                         continue

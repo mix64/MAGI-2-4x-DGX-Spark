@@ -96,10 +96,37 @@ if [[ ! "$SECONDS_LEN" =~ ^[0-9]+([.][0-9]+)?$ ]] || [[ "$SECONDS_LEN" =~ ^0+([.
   echo "ERROR: --seconds must be a positive number (got: ${SECONDS_LEN})" >&2
   exit 2
 fi
+if [[ "$DECODER" != "turbo" && "$DECODER" != "wan" ]]; then
+  echo "ERROR: --decoder must be 'turbo' or 'wan' (got: ${DECODER})" >&2
+  exit 2
+fi
+if [[ -z "$PROMPT" && -z "$PROMPT_FILE" ]]; then
+  echo "ERROR: Provide --prompt or --prompt-file" >&2
+  exit 2
+fi
 
 OUTPUT="$(_abs_path "$OUTPUT")"
-[[ -n "$PROMPT_FILE" ]] && PROMPT_FILE="$(_abs_path "$PROMPT_FILE")"
-[[ -n "$IMAGE" ]] && IMAGE="$(_abs_path "$IMAGE")"
+if [[ -n "$PROMPT_FILE" ]]; then
+  PROMPT_FILE="$(_abs_path "$PROMPT_FILE")"
+  if [[ ! -f "$PROMPT_FILE" ]]; then
+    echo "ERROR: --prompt-file not found: ${PROMPT_FILE}" >&2
+    exit 2
+  fi
+fi
+if [[ -n "$IMAGE" ]]; then
+  IMAGE="$(_abs_path "$IMAGE")"
+  if [[ ! -f "$IMAGE" ]]; then
+    echo "ERROR: --image not found: ${IMAGE}" >&2
+    exit 2
+  fi
+fi
+if [[ "$REF_GROUPS" != "[]" && "$REF_GROUPS" != "["* ]]; then
+  REF_GROUPS="$(_abs_path "$REF_GROUPS")"
+  if [[ ! -f "$REF_GROUPS" ]]; then
+    echo "ERROR: --reference-groups file not found: ${REF_GROUPS}" >&2
+    exit 2
+  fi
+fi
 mkdir -p "$(dirname "$OUTPUT")" "$WORK_DIR"
 RUN_ID="$(date +%Y%m%d_%H%M%S)_$$_s${SEED}"
 LATENT_PT="${WORK_DIR}/latent_${RUN_ID}.pt"
@@ -170,8 +197,25 @@ for i in 0 1 2 3; do
 done
 
 FAIL=0
-for p in "${pids[@]}"; do
-  if ! wait "$p"; then FAIL=1; fi
+remaining=("${pids[@]}")
+while [[ "${#remaining[@]}" -gt 0 ]]; do
+  if ! wait -n "${remaining[@]}"; then
+    FAIL=1
+    for p in "${pids[@]}"; do
+      kill "$p" 2>/dev/null || true
+    done
+    for p in "${pids[@]}"; do
+      wait "$p" 2>/dev/null || true
+    done
+    break
+  fi
+  next_rem=()
+  for p in "${remaining[@]}"; do
+    if kill -0 "$p" 2>/dev/null; then
+      next_rem+=("$p")
+    fi
+  done
+  remaining=("${next_rem[@]}")
 done
 if [[ "$FAIL" -ne 0 ]]; then
   exit "$FAIL"

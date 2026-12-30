@@ -11,13 +11,13 @@
 
 - **Co-Resident DiT + Text Encoder (86.33 GiB/node, peak 88.17 GiB/node at 540p 5 s)**:
   - **MAGI-2 NVFP4 DiT (`≈73.4 GiB/node`)**: Loads in **20.3 s** from pre-sharded per-rank local NVMe (or directly from the raw 37-shard `RBA-MAGI-2-NVFP4` directory).
-  - **Qwen3.5-27B TP=4 (`12.94 GiB/node`, BF16 exact)**: Loads in **5.1 s** across 4 nodes; encodes T2V / Ref2VA prompts in **0.9–2.8 s** (cosine `0.99992` vs. single-GPU BF16 baseline).
+  - **Qwen3.5-27B TP=4 (`12.94 GiB/node`, BF16 weights)**: Loads in **5.1 s** across 4 nodes; encodes T2V / Ref2VA prompts in **0.9–2.8 s** (cosine `0.99992` vs. single-GPU BF16 baseline).
   - Both models remain co-resident with **≈10.9–11.0 GiB/node** OS `MemAvailable` headroom throughout denoising.
 - **Native PyTorch + Triton NVFP4 W4A16 MoE (Zero ExLlamaV3 Dependency)**:
   - Bit-exact (`max_diff=0`) Triton batched NVFP4 dequantization (`E2M1` + `E4M3FN` CuTe 32×4×4 swizzled block-16 scales, `global_gain=1024.0`) directly into BF16 + PyTorch native `torch._grouped_mm` (≈96 ms/layer on GB10, zero activation quantization error).
   - `mm_layers` (`0, 1, 38, 39`), Dense/Attention weights (BF16 layer-sharded across 4 nodes), FP32 sensitive params (routers, norms, mHC, adapters, `sinks`), and VAEs remain **unquantized**.
 - **GB10 Fused Kernels & Collective Communication (`nccl` default / optional `spark_ring`)**:
-  - Pre-allocated BF16 MoE scratch buffers (≈320 MiB shared across 36 layers) + fused Triton kernels (`swiglu7`, weighted scatter-add, 3-modality RMSNorm, tiled `(s/rms)@W^T` mHC proj, Q/K norm+RoPE+pack, attention/sinks gates, 4×4 Sinkhorn, in-place `mHC` post).
+  - Pre-allocated BF16 MoE scratch buffers (≈352 MiB shared across 36 layers) + fused Triton kernels (`swiglu7`, weighted scatter-add, 3-modality RMSNorm, tiled `(s/rms)@W^T` mHC proj, Q/K norm+RoPE+pack, attention/sinks gates, 4×4 Sinkhorn, in-place `mHC` post).
   - Works out of the box with standard PyTorch `torch.distributed` (**NCCL**) on any 4-rank cluster; optionally supports an external zero-copy `libibverbs` RoCE ring (`SPARK_RING_DIR`) with overlapped 2-way head-split MoE RDMA pipelining (`MAGI2_MOE_PIPELINE=1`) and double-buffered async `dense_ag` prefetch (`MAGI2_ASYNC_DENSE_AG=1`).
 - **2-Stage UMA-Safe Execution (Single Unified Python Venv)**:
   - **Stage 1/2 (`generate_magi2.py`, 4 nodes)**: Encodes optional I2V/Ref2VA media before model load, loads `Qwen3.5-27B` TP=4 + `MAGI-2 NVFP4` co-resident, encodes prompt/refs via TP=4, runs 4-node DiT denoising, saves compact latents `.pt`, and exits to return unified memory to the OS.
@@ -92,7 +92,7 @@ All runtime knobs can be overridden per invocation without restarting or rebuild
 Place this repository at the **same absolute path** on all 4 nodes with passwordless SSH from rank 0 to ranks 0–3.
 
 1. **Single unified Python venv (all 4 nodes, e.g., `./.venv-dit`)**:
-   - Python 3.12, PyTorch `2.14.1+cu130`, Triton `3.8.0`, `transformers>=5.17.0` (tested `5.22.2`), `safetensors`, `diffusers`, `einops`, `pydantic`, `huggingface-hub`, `httpx`, `pillow`, `imageio[ffmpeg]`, `soundfile`
+   - Python 3.12, PyTorch `2.14.1+cu130`, Triton `3.8.0`, `transformers` (`5.22.2` tested; note that `TP4JointTextEncoder` bypasses upstream's `==5.17.0` pin and was verified bit-exact against `5.17.0`), `safetensors`, `diffusers`, `einops`, `pydantic`, `huggingface-hub`, `httpx`, `pillow`, `imageio[ffmpeg]`, `soundfile`
    - [SageAttention 2++ (`thu-ml/SageAttention`)](https://github.com/thu-ml/SageAttention) built for `sm_121a` from a `sm121`-enabled commit (commit [`eed55afe`](https://github.com/thu-ml/SageAttention/commit/eed55afe8c3213a2e32a7d6aec150fd79d6e49f5) or later — note that tag `v2.2.0` predates `sm121` support; on PyTorch 2.14 headers, switch `-std=c++17` to `-std=c++20`):
      ```bash
      git clone https://github.com/thu-ml/SageAttention && cd SageAttention
@@ -178,6 +178,6 @@ MAGI2_ATTN_BACKEND=sage2++ MAGI2_SOLVER=ab2 MAGI2_STEPS=10 bash scripts/run_magi
 
 ## License & Acknowledgements
 
-- **Original code in this repository** (pre-sharding scripts, Triton NVFP4 dequantization & fused kernels, communication wrapper, attention dispatcher, configs, benchmarks, documentation) is licensed under the **Apache License 2.0** (see [LICENSE](LICENSE)).
-- **Files containing portions adapted from [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2)** (marked with `Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved. Modified.` in the headers of `magi2_spark/model.py`, `magi2_spark/chunked_ops.py`, `magi2_spark/nvfp4_moe.py`, `magi2_spark/qwen35_tp.py`, `scripts/generate_magi2.py`, `scripts/stage_c_decode.py`) remain governed by the **[MAGI Model Community License Agreement v1.0](LICENSE-MAGI)** (see also [NOTICE](NOTICE)) with respect to all adapted portions — non-commercial use only; commercial use (including internal evaluation by for-profit organizations) requires a separate written license from Sand AI (`opensource@sand.ai`); using the model or its outputs to develop, train, fine-tune, or distill other AI models is prohibited without prior written authorization (except non-commercial derivatives based on MAGI-2 weights); all use is subject to Annex 1 (Acceptable Use Policy).
+- **Original standalone files in this repository** (`scripts/prepare_nvfp4_cluster.py`, `scripts/run_magi2.sh`, `magi2_spark/roce_parallel.py`, `magi2_spark/sharded_dense.py`, `magi2_spark/attention.py`, `magi2_spark/flash_attn_shim.py`, `configs/`, `benchmarks/`, documentation) are licensed under the **Apache License 2.0** (see [LICENSE](LICENSE)).
+- **Files containing portions adapted from [SandAI-org/MAGI-2](https://github.com/SandAI-org/MAGI-2)** (`magi2_spark/model.py`, `magi2_spark/chunked_ops.py`, `magi2_spark/nvfp4_moe.py`, `magi2_spark/qwen35_tp.py`, `scripts/generate_magi2.py`, `scripts/stage_c_decode.py`, each marked with `Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved. Modified.`) remain governed by the **[MAGI Model Community License Agreement v1.0](LICENSE-MAGI)** (see also [NOTICE](NOTICE)) — non-commercial use only; commercial use (including internal evaluation by for-profit organizations) requires a separate written license from Sand AI (`opensource@sand.ai`); using the model or its outputs to develop, train, fine-tune, or distill other AI models is prohibited without prior written authorization (except non-commercial derivatives based on MAGI-2 weights); all use is subject to Annex 1 (Acceptable Use Policy).
 - Built for [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAGI-2-NVFP4) with [SageAttention 2++](https://github.com/thu-ml/SageAttention).

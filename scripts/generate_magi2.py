@@ -3,9 +3,9 @@
 
 Portions adapted from SandAI-org/MAGI-2. Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved. Modified.
 
-Co-locates BOTH models in 4x DGX Spark unified memory (~85 GiB/node total):
-  - MAGI-2 NVFP4 DiT (4-rank MoE + sharded BF16 Dense): ~72.4 GiB/node
-  - Qwen3.5-27B Text Encoder (TP=4 BF16 exact)        : ~12.8 GiB/node
+Co-locates BOTH models in 4x DGX Spark unified memory (~86.3 GiB/node total):
+  - MAGI-2 NVFP4 DiT (4-rank MoE + sharded BF16 Dense): ~73.4 GiB/node
+  - Qwen3.5-27B Text Encoder (TP=4 BF16 weights)      : ~12.9 GiB/node
 
 Runs full T2V / I2V / Ref2VA end-to-end (Text+Media encode -> 4-node DiT denoise -> VAE decode)
 in a single 4-node invocation without unloading or reloading between stages.
@@ -166,22 +166,29 @@ def _decode_rank0(
         else:
             print(f"[Decode] Video via Wan2.2 VAE {tuple(video_latent.shape)} ...", flush=True)
             vae = get_vae2_2(args.vae_model_path, device, weight_dtype=torch.float32)
-            video = vae.decode(video_latent[None].to(device, torch.float32), chunk_size=_DECODE_CHUNK)[0]
+            video = vae.decode(video_latent[None].to(device, torch.float32))[0]
             del vae
-        video = (video[:, :-tail] if tail else video).clamp(-1, 1).add(1).mul(127.5).byte().permute(1, 2, 3, 0).cpu()
+
+        chunks = []
+        for start in range(0, video.shape[1], _DECODE_CHUNK):
+            chunk = video[:, start : start + _DECODE_CHUNK].float().mul(0.5).add(0.5).clamp(0, 1).mul(255)
+            chunks.append(chunk.permute(1, 2, 3, 0).to(torch.uint8).cpu())
+        del video
         gc.collect()
         torch.cuda.empty_cache()
+        frames = torch.cat(chunks + [chunks[-1][-1:]] * tail).numpy()
 
         print(f"[Decode] Audio via EAR_VAE {tuple(audio_latent.shape)} ...", flush=True)
         audio_vae = AudioVAE(args.audio_vae_path, args.audio_stats_path, device)
-        audio = audio_vae.decode(audio_latent.to(device))
+        waveform = audio_vae.decode(audio_latent.to(device)).T.float().cpu().numpy()
+        sr = audio_vae.sample_rate
         del audio_vae
         gc.collect()
         torch.cuda.empty_cache()
 
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    save_video(video, audio, str(out_path), fps)
+    save_video(str(out_path), frames, fps, waveform, sr)
     print(f"[Decode] Saved {out_path} in {time.perf_counter() - t0:.1f}s", flush=True)
 
 
@@ -319,6 +326,14 @@ def run_generation(
     result: Optional[tuple[torch.Tensor, torch.Tensor, float]] = None
     if rank == 0:
         print(f"[Denoise] Finished in {time.perf_counter() - t_den:.1f}s", flush=True)
+        if attn_cfg.log_min_lse and model.lse_stats:
+            worst_lse = min(v[0] for v in model.lse_stats.values())
+            worst_gate = min(v[1] for v in model.lse_stats.values())
+            print(
+                f"[Denoise] LSE summary across {len(model.lse_stats)} layers: "
+                f"min_lse={worst_lse:.3f}, min_sink_gate={worst_gate:.6f}",
+                flush=True,
+            )
         video_cpu = video.cpu()
         audio_cpu = audio.cpu()
         if args.save_latents:

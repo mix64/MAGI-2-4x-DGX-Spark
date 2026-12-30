@@ -109,7 +109,7 @@ def _make_ptr_table(t: torch.Tensor) -> torch.Tensor:
 
 
 class SharedNVFP4Scratch:
-    """Pre-allocated BF16 scratch buffers shared across all 36 NVFP4 MoE layers (~576 MiB total)."""
+    """Pre-allocated BF16 scratch buffers shared across all 36 NVFP4 MoE layers (~352 MiB total)."""
 
     def __init__(
         self,
@@ -326,6 +326,8 @@ class NVFP4MultiHeadMoE(nn.Module):
         triton_swiglu7_fused(gu_out, out=hid)
         del gu_out
         y_out = torch._grouped_mm(hid, dn_w, offs=offs)
+        if not y_out.is_contiguous():
+            y_out = y_out.contiguous()
         triton_weighted_scatter_add(out_h, tok_idx, y_out, w_tok)
 
     def forward_local_heads(

@@ -65,7 +65,15 @@ class LayerWeightShard:
         }
 
     @staticmethod
-    def from_prepacked(local_shard_u8: torch.Tensor, meta_dict: dict) -> "LayerWeightShard":
+    def from_prepacked(local_shard_u8: torch.Tensor, meta_dict: dict, world_size: int = 4) -> "LayerWeightShard":
+        total_padded = int(meta_dict["total_padded_bytes"])
+        if local_shard_u8.dtype != torch.uint8 or local_shard_u8.ndim != 1:
+            raise RuntimeError(f"Invalid prepacked shard tensor: {local_shard_u8.dtype} {tuple(local_shard_u8.shape)}")
+        if local_shard_u8.numel() * world_size != total_padded:
+            raise RuntimeError(
+                f"Prepacked shard size mismatch for layer {meta_dict['layer_idx']}: "
+                f"{local_shard_u8.numel()} * {world_size} != {total_padded}"
+            )
         metas = [
             TensorSliceMeta(
                 name=m["name"],
@@ -79,7 +87,7 @@ class LayerWeightShard:
         return LayerWeightShard(
             layer_idx=int(meta_dict["layer_idx"]),
             local_shard_u8=local_shard_u8.contiguous(),
-            total_padded_bytes=int(meta_dict["total_padded_bytes"]),
+            total_padded_bytes=total_padded,
             metas=metas,
         )
 
