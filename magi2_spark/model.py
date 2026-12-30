@@ -1,10 +1,10 @@
-"""4-node DGX Spark MAGI-2 Transformer.
+"""4-node DGX Spark MAGI-2 Transformer (NVFP4 MoE + Sharded BF16 Dense).
 
 Portions adapted from SandAI-org/MAGI-2. Copyright © 2026 SANDAI PTE. LIMITED. All rights reserved. Modified.
 
-- Mixed-precision per-layer/per-matrix EXL3 MoE experts (from quant_plan.json, no hardcoded K)
-- Layer-wise RoCE-sharded BF16 Dense & Attention weights (double-buffered for async prefetch)
-- Direct libibverbs zero-copy RoCE ring for seq_to_head / head_to_seq / gather_rows / weight All-Gather
+- Native NVFP4 W4A16 MoE experts (`DAGroup-PKU/RBA-MAGI-2-NVFP4`, 60.75 GiB/rank, zero ExLlamaV3 dep)
+- Layer-wise sharded BF16 Dense & Attention weights (double-buffered for async prefetch)
+- Collective communication via `RoCEParallelGroup` (`spark_ring` zero-copy RoCE or standard PyTorch NCCL)
 - Chunked mHC / PreAdapter / PostAdapter / Dense MLP + identity-perm fast path
 - Runtime env-switchable Attention (`sage2++` | `flash`)
 """
@@ -41,7 +41,7 @@ from .chunked_ops import (
     triton_rmsnorm,
     triton_swiglu7_pair,
 )
-from .exl3_moe import EXL3MultiHeadMoE, MatrixQuantSpec, SharedExpertScratch
+from .nvfp4_moe import NVFP4MultiHeadMoE, SharedNVFP4Scratch
 from .flash_attn_shim import ensure_flash_attn_installed
 from .sharded_dense import LayerWeightShard, bind_layer_weights
 
@@ -204,16 +204,14 @@ class SparkAttention(nn.Module):
 
 
 class SparkMoELayer(nn.Module):
-    """MoELayer with EXL3 routed experts + chunked shared/modality/split/merge MLPs."""
+    """MoELayer with NVFP4 routed experts + chunked shared/modality/split/merge MLPs."""
 
     def __init__(
         self,
         config: ModelConfig,
         rank: int,
         world_size: int,
-        gu_spec: MatrixQuantSpec,
-        dn_spec: MatrixQuantSpec,
-        scratch: SharedExpertScratch,
+        scratch: SharedNVFP4Scratch,
         swiglu_fn=swiglu7_pair,
     ) -> None:
         super().__init__()
@@ -222,17 +220,15 @@ class SparkMoELayer(nn.Module):
         self.pre_norm = RMSNorm(hidden, NUM_MODALITY)
         self.split_linear = GroupedLinear(hidden, mid)
         self.merge_linear = GroupedLinear(mid, hidden)
-        self.moe_mlp = EXL3MultiHeadMoE(
-            hidden=mid,
+        self.moe_mlp = NVFP4MultiHeadMoE(
             num_heads=moe.num_heads,
+            d_head=mid // moe.num_heads,
+            d_expert=moe.expert_intermediate_size,
             num_experts=moe.num_experts,
             top_k=moe.top_k,
             route_scale=moe.route_scale,
-            d_expert=moe.expert_intermediate_size,
             rank=rank,
             world_size=world_size,
-            gu_spec=gu_spec,
-            dn_spec=dn_spec,
             scratch=scratch,
             swiglu_fn=swiglu_fn,
         )
@@ -367,9 +363,7 @@ class SparkTransformerLayer(nn.Module):
         layer_idx: int,
         rank: int,
         world_size: int,
-        gu_spec: Optional[MatrixQuantSpec],
-        dn_spec: Optional[MatrixQuantSpec],
-        scratch: SharedExpertScratch,
+        scratch: SharedNVFP4Scratch,
         swiglu_fn=swiglu7_pair,
     ) -> None:
         super().__init__()
@@ -382,8 +376,7 @@ class SparkTransformerLayer(nn.Module):
 
         self.attention = SparkAttention(config, num_modality, layer_idx)
         if self.is_moe:
-            assert gu_spec is not None and dn_spec is not None
-            self.mlp = SparkMoELayer(config, rank, world_size, gu_spec, dn_spec, scratch, swiglu_fn=swiglu_fn)
+            self.mlp = SparkMoELayer(config, rank, world_size, scratch, swiglu_fn=swiglu_fn)
         else:
             self.mlp = MLP(c, config.intermediate_size, num_modality)
         self.mhc_attn = HyperConnection(self.n, c, num_modality)
@@ -463,39 +456,21 @@ class SparkMagi2Transformer(nn.Module):
         self.attn_cfg = attn_cfg or AttnRuntimeConfig.from_env()
         self.lse_stats: dict = {}
 
-        plan_path = ckpt_dir / "quant_plan.json"
-        self.quant_plan = json.loads(plan_path.read_text(encoding="utf-8"))
-
         swiglu_fn = triton_swiglu7_pair if compile_swiglu else swiglu7_pair
         moe_cfg = config.moe_config
         mid = moe_cfg.split_merge_intermediate_size or config.hidden_size
-        self.scratch = SharedExpertScratch(mid // moe_cfg.num_heads, moe_cfg.expert_intermediate_size, device)
+        self.scratch = SharedNVFP4Scratch(mid // moe_cfg.num_heads, moe_cfg.expert_intermediate_size, device)
 
-        # Build skeleton on meta device first (never allocate full 251 GiB BF16!)
+        # Build skeleton on meta device first (never allocate full BF16 weights!)
         with torch.device("meta"):
             self.pre_adapter = PreAdapter(config)
             self.post_adapter = PostAdapter(config)
-            layers = []
-            for i in range(config.num_layers):
-                if i in moe_cfg.moe_layers:
-                    lp = self.quant_plan["layers"][str(i)]
-                    gu_s = MatrixQuantSpec(
-                        k=lp["W_gate_up"]["K"],
-                        mcg=bool(lp["W_gate_up"].get("mcg", False)),
-                        mul1=bool(lp["W_gate_up"].get("mul1", False)),
-                    )
-                    dn_s = MatrixQuantSpec(
-                        k=lp["W_down"]["K"],
-                        mcg=bool(lp["W_down"].get("mcg", False)),
-                        mul1=bool(lp["W_down"].get("mul1", False)),
-                    )
-                else:
-                    gu_s = dn_s = None
-                layers.append(
-                    SparkTransformerLayer(
-                        config, i, parallel_group.rank, parallel_group.world_size, gu_s, dn_s, self.scratch, swiglu_fn
-                    )
+            layers = [
+                SparkTransformerLayer(
+                    config, i, parallel_group.rank, parallel_group.world_size, self.scratch, swiglu_fn
                 )
+                for i in range(config.num_layers)
+            ]
             self.layers = nn.ModuleList(layers)
 
         self.layer_shards: list[LayerWeightShard] = []
@@ -531,100 +506,178 @@ class SparkMagi2Transformer(nn.Module):
         dev = self.device
         dev_str = f"cuda:{dev.index if dev.index is not None else 0}" if dev.type == "cuda" else str(dev)
 
-        # 1. Load pre_adapter & post_adapter from model-00001 directly to CUDA
         self.pre_adapter.to_empty(device=dev)
         self.post_adapter.to_empty(device=dev)
         self.pre_adapter.rope.reset_buffers()
-        with safe_open(str(ckpt_dir / "model-00001-of-00041.safetensors"), framework="pt", device=dev_str) as f:
-            sd = {k: f.get_tensor(k) for k in f.keys()}
-        pre_sd = {k[len("pre_adapter.") :]: v for k, v in sd.items() if k.startswith("pre_adapter.")}
-        post_sd = {k[len("post_adapter.") :]: v for k, v in sd.items() if k.startswith("post_adapter.")}
-        # Verify pre_adapter expected parameter keys explicitly (rope buffers are non-persistent)
-        missing, unexpected = self.pre_adapter.load_state_dict(pre_sd, strict=False)
-        if missing or unexpected:
-            raise RuntimeError(f"pre_adapter key mismatch: missing={missing}, unexpected={unexpected}")
-        self.post_adapter.load_state_dict(post_sd, strict=True)
-        del sd, pre_sd, post_sd
 
-        # 2. Load each layer's F32 weights (replicated), Dense/Attention weights (4-way sharded), and EXL3 MoE (rank-local)
+        prepacked_dense = ckpt_dir / f"dense_non_moe_rank{rank}.safetensors"
+        rba_non_moe = ckpt_dir / "model-00001-of-00037.safetensors"
+
+        routers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+
+        if prepacked_dense.is_file():
+            # Fast per-rank local NVMe layout (~9.2 GiB packed dense+F32+adapters)
+            with safe_open(str(prepacked_dense), framework="pt", device=dev_str) as f:
+                meta = f.metadata() or {}
+                shard_metas = json.loads(meta["layer_shards_json"])
+                all_keys = list(f.keys())
+
+                pre_sd = {k[len("pre_adapter.") :]: f.get_tensor(k) for k in all_keys if k.startswith("pre_adapter.")}
+                post_sd = {k[len("post_adapter.") :]: f.get_tensor(k) for k in all_keys if k.startswith("post_adapter.")}
+                missing, unexpected = self.pre_adapter.load_state_dict(pre_sd, strict=False)
+                if missing or unexpected:
+                    raise RuntimeError(f"pre_adapter key mismatch: missing={missing}, unexpected={unexpected}")
+                self.post_adapter.load_state_dict(post_sd, strict=True)
+                del pre_sd, post_sd
+
+                by_layer: dict[int, list[str]] = {L: [] for L in range(self.config.num_layers)}
+                for k in all_keys:
+                    if k.startswith("block.layers."):
+                        L = int(k.split(".")[2])
+                        by_layer[L].append(k)
+
+                for L in range(self.config.num_layers):
+                    layer = self.layers[L]
+                    prefix = f"block.layers.{L}."
+                    rw = rb = None
+                    for full_k in by_layer[L]:
+                        rel_k = full_k[len(prefix) :]
+                        t = f.get_tensor(full_k)
+                        if rel_k == "mlp.moe_mlp.router.weight":
+                            rw = t
+                        elif rel_k == "mlp.moe_mlp.router.expert_bias":
+                            rb = t
+                        else:
+                            parts = rel_k.split(".")
+                            obj = layer
+                            for p in parts[:-1]:
+                                obj = getattr(obj, p)
+                            attr = parts[-1]
+                            cur = getattr(obj, attr)
+                            if isinstance(cur, nn.Parameter):
+                                setattr(obj, attr, nn.Parameter(t, requires_grad=False))
+                            else:
+                                obj.register_buffer(attr, t)
+                    if layer.is_moe:
+                        assert rw is not None and rb is not None, f"Missing router in layer {L}"
+                        routers[L] = (rw, rb)
+                    packed_u8 = f.get_tensor(f"packed_shard.layer_{L:02d}")
+                    self.layer_shards.append(LayerWeightShard.from_prepacked(packed_u8, shard_metas[str(L)]))
+        elif rba_non_moe.is_file():
+            # Direct load from unsplit DAGroup-PKU/RBA-MAGI-2-NVFP4 (37 shards)
+            with safe_open(str(rba_non_moe), framework="pt", device=dev_str) as f:
+                all_keys = list(f.keys())
+                pre_sd = {k[len("pre_adapter.") :]: f.get_tensor(k) for k in all_keys if k.startswith("pre_adapter.")}
+                post_sd = {k[len("post_adapter.") :]: f.get_tensor(k) for k in all_keys if k.startswith("post_adapter.")}
+                missing, unexpected = self.pre_adapter.load_state_dict(pre_sd, strict=False)
+                if missing or unexpected:
+                    raise RuntimeError(f"pre_adapter key mismatch: missing={missing}, unexpected={unexpected}")
+                self.post_adapter.load_state_dict(post_sd, strict=True)
+                del pre_sd, post_sd
+
+                by_layer: dict[int, list[str]] = {L: [] for L in range(self.config.num_layers)}
+                for k in all_keys:
+                    if k.startswith("block.layers."):
+                        L = int(k.split(".")[2])
+                        by_layer[L].append(k)
+
+                for L in range(self.config.num_layers):
+                    layer = self.layers[L]
+                    prefix = f"block.layers.{L}."
+                    sharded_dict: dict[str, torch.Tensor] = {}
+                    rw = rb = None
+                    for full_k in by_layer[L]:
+                        rel_k = full_k[len(prefix) :]
+                        t = f.get_tensor(full_k)
+                        if rel_k == "mlp.moe_mlp.router.weight":
+                            rw = t
+                        elif rel_k == "mlp.moe_mlp.router.expert_bias":
+                            rb = t
+                        elif _is_sharded_dense_key(rel_k, t):
+                            sharded_dict[rel_k] = t
+                        else:
+                            parts = rel_k.split(".")
+                            obj = layer
+                            for p in parts[:-1]:
+                                obj = getattr(obj, p)
+                            attr = parts[-1]
+                            cur = getattr(obj, attr)
+                            if isinstance(cur, nn.Parameter):
+                                setattr(obj, attr, nn.Parameter(t, requires_grad=False))
+                            else:
+                                obj.register_buffer(attr, t)
+                    shard = LayerWeightShard.pack_from_state_dict(L, sharded_dict, rank=rank, world_size=ws, device=dev)
+                    self.layer_shards.append(shard)
+                    del sharded_dict
+                    if layer.is_moe:
+                        assert rw is not None and rb is not None, f"Missing router in layer {L}"
+                        routers[L] = (rw, rb)
+        else:
+            raise FileNotFoundError(
+                f"Expected either {prepacked_dense.name} or {rba_non_moe.name} in {ckpt_dir}"
+            )
+
+        # Load rank-local NVFP4 MoE weights (60.75 GiB/rank across 36 layers)
         for L in range(self.config.num_layers):
             layer = self.layers[L]
-            prefix = f"block.layers.{L}."
-            dense_path = (
-                ckpt_dir / f"dense_layer_{L:02d}.safetensors"
-                if layer.is_moe
-                else ckpt_dir / f"model-{L + 2:05d}-of-00041.safetensors"
-            )
-            sharded_dict: dict[str, torch.Tensor] = {}
-            router_w = None
-            router_b = None
+            if not layer.is_moe:
+                continue
+            moe = layer.mlp.moe_mlp
+            lH, E = moe.local_heads, moe.num_experts
+            h0 = moe.head_start
+            rw, rb = routers.pop(L)
+            if rw.shape[0] == lH * E:
+                rw_loc = rw.view(lH, E, moe.d_head).contiguous()
+                rb_loc = rb.view(lH, E).contiguous()
+            else:
+                rw_loc = rw[h0 * E : (h0 + lH) * E].view(lH, E, moe.d_head).contiguous()
+                rb_loc = rb[h0 * E : (h0 + lH) * E].view(lH, E).contiguous()
+            del rw, rb
 
-            with safe_open(str(dense_path), framework="pt", device=dev_str) as f:
-                for full_k in f.keys():
-                    if not full_k.startswith(prefix):
-                        continue
-                    rel_k = full_k[len(prefix) :]
-                    t = f.get_tensor(full_k)
-                    if rel_k == "mlp.moe_mlp.router.weight":
-                        router_w = t
-                    elif rel_k == "mlp.moe_mlp.router.expert_bias":
-                        router_b = t
-                    elif _is_sharded_dense_key(rel_k, t):
-                        sharded_dict[rel_k] = t
-                    else:
-                        # Small F32 parameter (norm, mhc, linear_g, sinks): place directly on device
-                        parts = rel_k.split(".")
-                        obj = layer
-                        for p in parts[:-1]:
-                            obj = getattr(obj, p)
-                        attr = parts[-1]
-                        cur = getattr(obj, attr)
-                        if isinstance(cur, nn.Parameter):
-                            setattr(obj, attr, nn.Parameter(t, requires_grad=False))
-                        else:
-                            obj.register_buffer(attr, t)
-
-            # Pack 1/4 shard of BF16 Dense/Attention weights for this rank
-            shard = LayerWeightShard.pack_from_state_dict(L, sharded_dict, rank=rank, world_size=ws, device=dev)
-            self.layer_shards.append(shard)
-            del sharded_dict
-
-            # Load rank-local EXL3 MoE weights directly to CUDA
-            if layer.is_moe:
-                moe = layer.mlp.moe_mlp
-                lH, E = moe.local_heads, moe.num_experts
-                h0 = moe.head_start
-                rw_loc = router_w[h0 * E : (h0 + lH) * E].view(lH, E, moe.d_head).contiguous()
-                rb_loc = router_b[h0 * E : (h0 + lH) * E].view(lH, E).contiguous()
-                del router_w, router_b
-
-                moe_path = ckpt_dir / f"moe_layer_{L:02d}_rank{rank}.safetensors"
-                with safe_open(str(moe_path), framework="pt", device=dev_str) as f:
-                    meta = f.metadata() or {}
-                    expected_meta = {
-                        "layer": str(L),
-                        "rank": str(rank),
-                        "world_size": str(ws),
-                        "W_gate_up_K": str(moe.gu_spec.k_kernel),
-                        "W_gate_up_mcg": str(moe.gu_spec.mcg),
-                        "W_gate_up_mul1": str(moe.gu_spec.mul1),
-                        "W_down_K": str(moe.dn_spec.k_kernel),
-                        "W_down_mcg": str(moe.dn_spec.mcg),
-                        "W_down_mul1": str(moe.dn_spec.mul1),
-                    }
-                    mismatches = {k: (meta.get(k), v) for k, v in expected_meta.items() if meta.get(k) != v}
-                    if mismatches:
-                        raise RuntimeError(f"Metadata mismatch in {moe_path.name}: {mismatches}")
-                    moe.load_packed_weights(
+            local_moe = ckpt_dir / f"nvfp4_layer_{L:02d}_rank{rank}.safetensors"
+            rba_moe = ckpt_dir / f"model-{L:05d}-of-00037.safetensors"
+            if local_moe.is_file():
+                with safe_open(str(local_moe), framework="pt", device=dev_str) as f:
+                    moe.load_nvfp4_weights(
                         router_weight_local=rw_loc,
                         router_bias_local=rb_loc,
-                        gu_trellis=f.get_tensor("W_gate_up.trellis"),
-                        gu_suh=f.get_tensor("W_gate_up.suh"),
-                        gu_svh=f.get_tensor("W_gate_up.svh"),
-                        dn_trellis=f.get_tensor("W_down.trellis"),
-                        dn_suh=f.get_tensor("W_down.suh"),
-                        dn_svh=f.get_tensor("W_down.svh"),
+                        gu_qweight=f.get_tensor("W_gate_up.qweight"),
+                        gu_scales=f.get_tensor("W_gate_up.scales_swizzled"),
+                        dn_qweight=f.get_tensor("W_down.qweight"),
+                        dn_scales=f.get_tensor("W_down.scales_swizzled"),
                     )
+            elif rba_moe.is_file():
+                p0, p1 = 2 * rank, 2 * rank + 1
+                pfx = f"block.layers.{L}.mlp.moe_mlp."
+                with safe_open(str(rba_moe), framework="pt", device=dev_str) as f:
+                    gu_q = torch.cat(
+                        [f.get_tensor(f"{pfx}W_gate_up.part_{p0}.qweight"), f.get_tensor(f"{pfx}W_gate_up.part_{p1}.qweight")],
+                        dim=0,
+                    )
+                    gu_s = torch.cat(
+                        [f.get_tensor(f"{pfx}W_gate_up.part_{p0}.scales_swizzled"), f.get_tensor(f"{pfx}W_gate_up.part_{p1}.scales_swizzled")],
+                        dim=0,
+                    )
+                    dn_q = torch.cat(
+                        [f.get_tensor(f"{pfx}W_down.part_{p0}.qweight"), f.get_tensor(f"{pfx}W_down.part_{p1}.qweight")],
+                        dim=0,
+                    )
+                    dn_s = torch.cat(
+                        [f.get_tensor(f"{pfx}W_down.part_{p0}.scales_swizzled"), f.get_tensor(f"{pfx}W_down.part_{p1}.scales_swizzled")],
+                        dim=0,
+                    )
+                moe.load_nvfp4_weights(
+                    router_weight_local=rw_loc,
+                    router_bias_local=rb_loc,
+                    gu_qweight=gu_q,
+                    gu_scales=gu_s,
+                    dn_qweight=dn_q,
+                    dn_scales=dn_s,
+                )
+            else:
+                raise FileNotFoundError(
+                    f"Missing NVFP4 MoE shard for layer {L}: expected {local_moe.name} or {rba_moe.name} in {ckpt_dir}"
+                )
 
         # Verify no uninitialized meta tensors remain on non-sharded parameters/buffers
         for L, layer in enumerate(self.layers):

@@ -317,6 +317,16 @@ class RoCEParallelGroup:
         self.all_gather_flat_into(x_c.view(torch.uint8).reshape(-1), out.view(torch.uint8).reshape(self.world_size, -1))
         return out
 
+    def all_reduce_sum(self, x: torch.Tensor) -> torch.Tensor:
+        """Exact 4-rank sum all-reduce (used by Qwen3.5-27B TP=4 text encoder)."""
+        if self.backend == "nccl":
+            out = x.contiguous()
+            dist.all_reduce(out, op=dist.ReduceOp.SUM)
+            return out
+        # SparkRing: gather [4, *x.shape] and sum in FP32 for deterministic accuracy
+        gathered = self.gather_rows(x.contiguous().unsqueeze(0))
+        return gathered.float().sum(dim=0).to(x.dtype)
+
     def all_gather_flat_into(
         self,
         local_u8: torch.Tensor,

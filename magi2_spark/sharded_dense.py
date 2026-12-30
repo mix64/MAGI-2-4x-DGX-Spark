@@ -24,6 +24,15 @@ class TensorSliceMeta:
     nbytes: int
 
 
+_DTYPE_TO_STR = {
+    torch.bfloat16: "bfloat16",
+    torch.float16: "float16",
+    torch.float32: "float32",
+    torch.uint8: "uint8",
+}
+_STR_TO_DTYPE = {v: k for k, v in _DTYPE_TO_STR.items()}
+
+
 class LayerWeightShard:
     """Holds one layer's 1/4 shard of flat-packed Dense/Attention weights."""
 
@@ -38,6 +47,41 @@ class LayerWeightShard:
         self.local_shard_u8 = local_shard_u8  # 1D uint8 on CUDA, length = total_padded_bytes // 4
         self.total_padded_bytes = total_padded_bytes
         self.metas = metas
+
+    def to_meta_dict(self) -> dict:
+        return {
+            "layer_idx": self.layer_idx,
+            "total_padded_bytes": self.total_padded_bytes,
+            "metas": [
+                {
+                    "name": m.name,
+                    "shape": list(m.shape),
+                    "dtype": _DTYPE_TO_STR[m.dtype],
+                    "offset_bytes": m.offset_bytes,
+                    "nbytes": m.nbytes,
+                }
+                for m in self.metas
+            ],
+        }
+
+    @staticmethod
+    def from_prepacked(local_shard_u8: torch.Tensor, meta_dict: dict) -> "LayerWeightShard":
+        metas = [
+            TensorSliceMeta(
+                name=m["name"],
+                shape=tuple(m["shape"]),
+                dtype=_STR_TO_DTYPE[m["dtype"]],
+                offset_bytes=int(m["offset_bytes"]),
+                nbytes=int(m["nbytes"]),
+            )
+            for m in meta_dict["metas"]
+        ]
+        return LayerWeightShard(
+            layer_idx=int(meta_dict["layer_idx"]),
+            local_shard_u8=local_shard_u8.contiguous(),
+            total_padded_bytes=int(meta_dict["total_padded_bytes"]),
+            metas=metas,
+        )
 
     @staticmethod
     def pack_from_state_dict(

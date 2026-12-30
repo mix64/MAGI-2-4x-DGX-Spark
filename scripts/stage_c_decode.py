@@ -44,7 +44,7 @@ def main() -> None:
     parser.add_argument("--audio-vae-path", default="./models/EAR_VAE")
     parser.add_argument(
         "--audio-stats-path",
-        default="./models/MAGI-2-EXL3-6.13bpw/audio_latent_stats.safetensors",
+        default="./models/MAGI-2-NVFP4-local/audio_latent_stats.safetensors",
     )
     args = parser.parse_args()
 
