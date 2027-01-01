@@ -6,7 +6,7 @@ Portions adapted from SandAI-org/MAGI-2. Copyright © 2026 SANDAI PTE. LIMITED. 
 - Layer-wise sharded BF16 Dense & Attention weights (double-buffered for async prefetch)
 - Collective communication via `RoCEParallelGroup` (`spark_ring` zero-copy RoCE or standard PyTorch NCCL)
 - Chunked mHC / PreAdapter / PostAdapter / Dense MLP + identity-perm fast path
-- Runtime env-switchable Attention (`sage2++` | `flash`)
+- Runtime env-switchable Attention (`spark_attn` default | `sage2++` | `sol_attn2` | `flash`)
 """
 
 from __future__ import annotations
@@ -109,6 +109,7 @@ class SparkAttention(nn.Module):
         audio_end_token: Optional[int],
         lse_stats: Optional[dict],
         chunk_size: int = 16384,
+        step_idx: int = 0,
     ) -> torch.Tensor:
         rows, H, G, D = x.shape[0], self.num_heads_q, self.num_heads_kv, self.head_dim
         ws = parallel_group.world_size
@@ -119,8 +120,13 @@ class SparkAttention(nn.Module):
         g_out = torch.empty((rows, H), dtype=torch.float32, device=x.device)
         use_fused_qkv = x.is_cuda and D == 128 and rope_mod.shape[-1] <= 128
         if use_fused_qkv:
-            # Chunked fused Triton path: RMSNorm -> QKV linear -> fused Q/K norm+RoPE+pack directly to [ws, rows, pack_h, D]!
-            qkv_pack_4 = torch.empty((ws, rows, h_loc + 2 * g_loc, D), dtype=torch.bfloat16, device=x.device)
+            # Zero-copy direct staging into RDMA send buffer when available!
+            pack_shape = (ws, rows, h_loc + 2 * g_loc, D)
+            direct_stage = parallel_group.get_a2a_send_view_4way(pack_shape, torch.bfloat16)
+            if direct_stage is not None:
+                qkv_pack_4, pb_qkv, st_qkv = direct_stage
+            else:
+                qkv_pack_4 = torch.empty(pack_shape, dtype=torch.bfloat16, device=x.device)
             for start in range(0, rows, chunk_size):
                 end = min(start + chunk_size, rows)
                 cs = slice_modality_sizes(ctx.sizes, start, end)
@@ -145,8 +151,17 @@ class SparkAttention(nn.Module):
                     T_total=rows,
                 )
                 del qkv
-            qkv_h = parallel_group.a2a_prepacked_4way(qkv_pack_4)
-            del qkv_pack_4
+            if direct_stage is not None:
+                q_h, k_h, v_h = parallel_group.a2a_in_split_qkv_direct(
+                    pb_qkv, st_qkv, rows, h_loc, g_loc, D, torch.bfloat16
+                )
+            else:
+                qkv_h = parallel_group.a2a_prepacked_4way(qkv_pack_4)
+                del qkv_pack_4
+                q_h = qkv_h[:, :h_loc].contiguous()
+                k_h = qkv_h[:, h_loc : h_loc + g_loc].contiguous()
+                v_h = qkv_h[:, h_loc + g_loc :].contiguous()
+                del qkv_h
         else:
             qkv_pack = torch.empty((rows, ws, h_loc + 2 * g_loc, D), dtype=torch.bfloat16, device=x.device)
             for start in range(0, rows, chunk_size):
@@ -167,11 +182,10 @@ class SparkAttention(nn.Module):
                 qkv_pack = qkv_pack[ctx.inv_perm]
             qkv_h = parallel_group.seq_to_head(qkv_pack.view(rows, ws * (h_loc + 2 * g_loc), D))
             del qkv_pack
-
-        q_h = qkv_h[:, :h_loc].contiguous()
-        k_h = qkv_h[:, h_loc : h_loc + g_loc].contiguous()
-        v_h = qkv_h[:, h_loc + g_loc :].contiguous()
-        del qkv_h
+            q_h = qkv_h[:, :h_loc].contiguous()
+            k_h = qkv_h[:, h_loc : h_loc + g_loc].contiguous()
+            v_h = qkv_h[:, h_loc + g_loc :].contiguous()
+            del qkv_h
 
         sinks_local = self.sinks.chunk(parallel_group.world_size, dim=-1)[parallel_group.rank]
         attn_h = dispatch_attention(
@@ -185,6 +199,7 @@ class SparkAttention(nn.Module):
             video_tokens=video_tokens,
             audio_end_token=audio_end_token,
             lse_stats=lse_stats,
+            step_idx=step_idx,
         )
         del q_h, k_h, v_h
 
@@ -249,6 +264,7 @@ class SparkMoELayer(nn.Module):
         on_local_end=None,
         rdma_pool: Optional[ThreadPoolExecutor] = None,
         prefetch_fn=None,
+        use_w4a4: Optional[bool] = None,
     ) -> torch.Tensor:
         T = x.shape[0]
         # 1. Chunked Triton pre_norm (13.8x faster) + split_linear -> [T, mid]
@@ -279,24 +295,20 @@ class SparkMoELayer(nn.Module):
 
         if use_pipe:
             s4 = split_out.view(T, ws, lH, moe.d_head)
-            send_A = s4[:, :, :half_h, :].transpose(0, 1).contiguous()
-            send_B = s4[:, :, half_h:, :].transpose(0, 1).contiguous()
-            del split_out, s4
 
-            # (a) Chunk A a2a_in (sync)
-            pb, st = parallel_group.stage_a2a_send_4way(send_A)
-            del send_A
+            # (a) Chunk A a2a_in (direct 1-pass copy into RDMA send buffer — zero send_A temp!)
+            pb, st = parallel_group.stage_a2a_send_4way_t_ws(s4[:, :, :half_h, :])
             torch.cuda.current_stream(x.device).synchronize()
             parallel_group.run_a2a_rdma_only(pb, st)
             heads_A = parallel_group.read_a2a_recv_as((ws * T, half_h, moe.d_head), x.dtype, pb, st)
 
-            # (b) Stage Chunk B send buffer on main stream, then run B's NIC-only a2a_in behind A's moe_local!
-            parallel_group.stage_a2a_send_4way(send_B)
-            del send_B
+            # (b) Stage Chunk B directly from s4 on main stream, then run B's NIC-only a2a_in behind A's moe_local!
+            parallel_group.stage_a2a_send_4way_t_ws(s4[:, :, half_h:, :])
+            del split_out, s4
             torch.cuda.current_stream(x.device).synchronize()
             fut_b_in = rdma_pool.submit(parallel_group.run_a2a_rdma_only, pb, st)
             try:
-                moe_h_A = moe.forward_local_heads(heads_A, head_offset=0)
+                moe_h_A = moe.forward_local_heads(heads_A, head_offset=0, use_w4a4=use_w4a4)
             finally:
                 fut_b_in.result()
             del heads_A
@@ -314,27 +326,26 @@ class SparkMoELayer(nn.Module):
 
             fut_a_out = rdma_pool.submit(_a_out_and_prefetch)
             try:
-                moe_h_B = moe.forward_local_heads(heads_B, head_offset=half_h)
+                moe_h_B = moe.forward_local_heads(heads_B, head_offset=half_h, use_w4a4=use_w4a4)
             finally:
                 fut_a_out.result()
             del heads_B
-            out_A = parallel_group.read_a2a_recv_as((ws, T, half_h, moe.d_head), x.dtype, pb, st, transpose_01=True)
+            moe_out_4 = torch.empty((T, ws, lH, moe.d_head), dtype=x.dtype, device=x.device)
+            parallel_group.read_a2a_recv_into_t_ws(moe_out_4[:, :, :half_h, :], pb, st)
 
-            # (d) Chunk B a2a_out (sync)
+            # (d) Chunk B a2a_out (sync, direct 1-pass copy into moe_out_4 — zero out_B temp!)
             parallel_group.stage_a2a_send_4way(moe_h_B.view(ws, T, half_h, moe.d_head))
             del moe_h_B
             torch.cuda.current_stream(x.device).synchronize()
             parallel_group.run_a2a_rdma_only(pb, st)
-            out_B = parallel_group.read_a2a_recv_as((ws, T, half_h, moe.d_head), x.dtype, pb, st, transpose_01=True)
+            parallel_group.read_a2a_recv_into_t_ws(moe_out_4[:, :, half_h:, :], pb, st)
 
-            moe_out_4 = torch.empty((T, ws, lH, moe.d_head), dtype=x.dtype, device=x.device)
-            moe_out_4[:, :, :half_h] = out_A
-            moe_out_4[:, :, half_h:] = out_B
-            del out_A, out_B
             moe_out = moe_out_4.reshape(T, -1)
             del moe_out_4
         else:
-            moe_out = moe(split_out, parallel_group, on_local_start=on_local_start, on_local_end=on_local_end)
+            moe_out = moe(
+                split_out, parallel_group, on_local_start=on_local_start, on_local_end=on_local_end, use_w4a4=use_w4a4
+            )
             del split_out
 
         # 3. Chunked merge_linear + shared + modality (exact BF16 order: routed + (shared + specific))
@@ -397,12 +408,23 @@ class SparkTransformerLayer(nn.Module):
         on_moe_local_end=None,
         rdma_pool: Optional[ThreadPoolExecutor] = None,
         prefetch_fn=None,
+        step_idx: int = 0,
+        use_w4a4: Optional[bool] = None,
     ) -> torch.Tensor:
         s = x.view(x.shape[0], self.n, -1)
 
         h_post, h_res, inp = chunked_mhc_pre(self.mhc_attn, s, ctx.sizes)
         attn_out = self.attention(
-            inp, rope, ctx, identity_perm, parallel_group, attn_cfg, video_tokens, audio_end_token, lse_stats
+            inp,
+            rope,
+            ctx,
+            identity_perm,
+            parallel_group,
+            attn_cfg,
+            video_tokens,
+            audio_end_token,
+            lse_stats,
+            step_idx=step_idx,
         )
         del inp
         chunked_mhc_post_inplace(s, attn_out, h_post, h_res)
@@ -418,9 +440,16 @@ class SparkTransformerLayer(nn.Module):
                 on_local_end=on_moe_local_end,
                 rdma_pool=rdma_pool,
                 prefetch_fn=prefetch_fn,
+                use_w4a4=use_w4a4,
             )
         else:
-            mlp_out = _chunked_mlp_forward(self.mlp, inp, ctx.sizes, swiglu_fn=self.swiglu_fn)
+            if on_moe_local_start is not None:
+                on_moe_local_start()
+            try:
+                mlp_out = _chunked_mlp_forward(self.mlp, inp, ctx.sizes, swiglu_fn=self.swiglu_fn)
+            finally:
+                if on_moe_local_end is not None:
+                    on_moe_local_end()
         del inp
         chunked_mhc_post_inplace(s, mlp_out, h_post, h_res)
         del mlp_out, h_post, h_res
@@ -454,6 +483,10 @@ class SparkMagi2Transformer(nn.Module):
         self.parallel_group = parallel_group
         self.device = device
         self.attn_cfg = attn_cfg or AttnRuntimeConfig.from_env()
+        self.moe_w4a4 = os.environ.get("MAGI2_MOE_W4A4", "1") == "1"
+        self.moe_w4a4_warmup_steps = int(os.environ.get("MAGI2_MOE_W4A4_WARMUP_STEPS", "2"))
+        raw_skip = os.environ.get("MAGI2_MOE_W4A4_SKIP_LAYERS", "").strip()
+        self.moe_w4a4_skip_layers = frozenset(int(x) for x in raw_skip.split(",") if x.strip()) if raw_skip else frozenset()
         self.lse_stats: dict = {}
 
         swiglu_fn = triton_swiglu7_pair if compile_swiglu else swiglu7_pair
@@ -715,6 +748,7 @@ class SparkMagi2Transformer(nn.Module):
         valid: int,
         video_tokens: Optional[int] = None,
         audio_end_token: Optional[int] = None,
+        step_idx: int = 0,
     ) -> torch.Tensor:
         start, end = self.parallel_group.row_range(x.shape[0])
         is_text = modality == TEXT
@@ -777,14 +811,13 @@ class SparkMagi2Transformer(nn.Module):
                 torch.cuda.synchronize()
                 prof["dense_ag"] += _time.perf_counter() - t0
 
-            # Overlap next layer's dense_ag behind this layer's moe_local compute whenever it fits in the alternate buffer
-            # (covers L2..36 -> L3..37 AND L37 -> L38 mm_layer 2.49 GB with zero extra VRAM!)
+            # Overlap next layer's dense_ag behind this layer's MLP/MoE compute whenever it fits in the alternate buffer
+            # (covers L1 -> L2, L2..36 -> L3..37, AND L37 -> L38 mm_layer 2.49 GB with zero extra VRAM!)
             on_start = None
             on_end = None
             prefetch_fn = None
             if (
                 self.async_dense_ag
-                and layer.is_moe
                 and (L + 1) < len(self.layers)
                 and self.layer_shards[L + 1].total_padded_bytes <= self.dense_work_bufs[1 - cur_buf_idx].numel()
             ):
@@ -838,6 +871,12 @@ class SparkMagi2Transformer(nn.Module):
                     on_moe_local_end=on_end,
                     rdma_pool=self._prefetch_pool,
                     prefetch_fn=prefetch_fn,
+                    step_idx=step_idx,
+                    use_w4a4=(
+                        self.moe_w4a4
+                        and step_idx >= self.moe_w4a4_warmup_steps
+                        and L not in self.moe_w4a4_skip_layers
+                    ),
                 )
             else:
                 hidden = layer(
@@ -854,6 +893,12 @@ class SparkMagi2Transformer(nn.Module):
                     on_moe_local_end=on_end,
                     rdma_pool=self._prefetch_pool,
                     prefetch_fn=prefetch_fn,
+                    step_idx=step_idx,
+                    use_w4a4=(
+                        self.moe_w4a4
+                        and step_idx >= self.moe_w4a4_warmup_steps
+                        and L not in self.moe_w4a4_skip_layers
+                    ),
                 )
 
         if profile and self.parallel_group.rank == 0:
@@ -880,6 +925,8 @@ class SparkMagi2Transformer(nn.Module):
         on_moe_local_end=None,
         rdma_pool: Optional[ThreadPoolExecutor] = None,
         prefetch_fn=None,
+        step_idx: int = 0,
+        use_w4a4: Optional[bool] = None,
     ) -> torch.Tensor:
         import time as _time
 
@@ -901,7 +948,12 @@ class SparkMagi2Transformer(nn.Module):
         t0 = _tick()
         g_out = torch.empty((rows, H), dtype=torch.float32, device=inp.device)
         if use_fused_qkv:
-            qkv_pack_4 = torch.empty((ws, rows, h_loc + 2 * g_loc, D), dtype=torch.bfloat16, device=inp.device)
+            pack_shape = (ws, rows, h_loc + 2 * g_loc, D)
+            direct_stage = self.parallel_group.get_a2a_send_view_4way(pack_shape, torch.bfloat16)
+            if direct_stage is not None:
+                qkv_pack_4, pb_qkv, st_qkv = direct_stage
+            else:
+                qkv_pack_4 = torch.empty(pack_shape, dtype=torch.bfloat16, device=inp.device)
             for st in range(0, rows, 16384):
                 en = min(st + 16384, rows)
                 cs = slice_modality_sizes(ctx.sizes, st, en)
@@ -929,8 +981,17 @@ class SparkMagi2Transformer(nn.Module):
             prof["attn_qkv"] += _tick() - t0
 
             t0 = _tick()
-            qkv_h = self.parallel_group.a2a_prepacked_4way(qkv_pack_4)
-            del qkv_pack_4
+            if direct_stage is not None:
+                q_h, k_h, v_h = self.parallel_group.a2a_in_split_qkv_direct(
+                    pb_qkv, st_qkv, rows, h_loc, g_loc, D, torch.bfloat16
+                )
+            else:
+                qkv_h = self.parallel_group.a2a_prepacked_4way(qkv_pack_4)
+                del qkv_pack_4
+                q_h = qkv_h[:, :h_loc].contiguous()
+                k_h = qkv_h[:, h_loc : h_loc + g_loc].contiguous()
+                v_h = qkv_h[:, h_loc + g_loc :].contiguous()
+                del qkv_h
         else:
             qkv_pack = torch.empty((rows, ws, h_loc + 2 * g_loc, D), dtype=torch.bfloat16, device=inp.device)
             for st in range(0, rows, 16384):
@@ -954,11 +1015,10 @@ class SparkMagi2Transformer(nn.Module):
             t0 = _tick()
             qkv_h = self.parallel_group.seq_to_head(qkv_pack.view(rows, ws * (h_loc + 2 * g_loc), D))
             del qkv_pack
-
-        q_h = qkv_h[:, :h_loc].contiguous()
-        k_h = qkv_h[:, h_loc : h_loc + g_loc].contiguous()
-        v_h = qkv_h[:, h_loc + g_loc :].contiguous()
-        del qkv_h
+            q_h = qkv_h[:, :h_loc].contiguous()
+            k_h = qkv_h[:, h_loc : h_loc + g_loc].contiguous()
+            v_h = qkv_h[:, h_loc + g_loc :].contiguous()
+            del qkv_h
         prof["attn_a2a_in"] += _tick() - t0
 
         t0 = _tick()
@@ -967,6 +1027,7 @@ class SparkMagi2Transformer(nn.Module):
             q_h, k_h, v_h, sinks_local, ctx.valid,
             layer_idx=attn.layer_idx, cfg=self.attn_cfg,
             video_tokens=video_tokens, audio_end_token=audio_end_token, lse_stats=self.lse_stats,
+            step_idx=step_idx,
         )
         del q_h, k_h, v_h
         prof["attn_core"] += _tick() - t0
@@ -1025,22 +1086,23 @@ class SparkMagi2Transformer(nn.Module):
             if use_pipe:
                 t0 = _tick()
                 s4 = split_out.view(T, ws, lH, moe.d_head)
-                send_A = s4[:, :, :half_h, :].transpose(0, 1).contiguous()
-                send_B = s4[:, :, half_h:, :].transpose(0, 1).contiguous()
-                del split_out, s4
 
-                pb, st = self.parallel_group.stage_a2a_send_4way(send_A)
-                del send_A
+                pb, st = self.parallel_group.stage_a2a_send_4way_t_ws(s4[:, :, :half_h, :])
                 torch.cuda.current_stream(inp.device).synchronize()
                 self.parallel_group.run_a2a_rdma_only(pb, st)
                 heads_A = self.parallel_group.read_a2a_recv_as((ws * T, half_h, moe.d_head), inp.dtype, pb, st)
 
-                self.parallel_group.stage_a2a_send_4way(send_B)
-                del send_B
+                self.parallel_group.stage_a2a_send_4way_t_ws(s4[:, :, half_h:, :])
+                del split_out, s4
                 torch.cuda.current_stream(inp.device).synchronize()
                 fut_b_in = rdma_pool.submit(self.parallel_group.run_a2a_rdma_only, pb, st)
+                use_w4a4_L = (
+                    self.moe_w4a4
+                    and step_idx >= self.moe_w4a4_warmup_steps
+                    and layer.layer_idx not in self.moe_w4a4_skip_layers
+                )
                 try:
-                    moe_h_A = moe.forward_local_heads(heads_A, head_offset=0)
+                    moe_h_A = moe.forward_local_heads(heads_A, head_offset=0, use_w4a4=use_w4a4_L)
                 finally:
                     fut_b_in.result()
                 del heads_A
@@ -1057,26 +1119,19 @@ class SparkMagi2Transformer(nn.Module):
 
                 fut_a_out = rdma_pool.submit(_a_out_and_prefetch)
                 try:
-                    moe_h_B = moe.forward_local_heads(heads_B, head_offset=half_h)
+                    moe_h_B = moe.forward_local_heads(heads_B, head_offset=half_h, use_w4a4=use_w4a4_L)
                 finally:
                     fut_a_out.result()
                 del heads_B
-                out_A = self.parallel_group.read_a2a_recv_as(
-                    (ws, T, half_h, moe.d_head), inp.dtype, pb, st, transpose_01=True
-                )
+                moe_out_4 = torch.empty((T, ws, lH, moe.d_head), dtype=inp.dtype, device=inp.device)
+                self.parallel_group.read_a2a_recv_into_t_ws(moe_out_4[:, :, :half_h, :], pb, st)
 
                 self.parallel_group.stage_a2a_send_4way(moe_h_B.view(ws, T, half_h, moe.d_head))
                 del moe_h_B
                 torch.cuda.current_stream(inp.device).synchronize()
                 self.parallel_group.run_a2a_rdma_only(pb, st)
-                out_B = self.parallel_group.read_a2a_recv_as(
-                    (ws, T, half_h, moe.d_head), inp.dtype, pb, st, transpose_01=True
-                )
+                self.parallel_group.read_a2a_recv_into_t_ws(moe_out_4[:, :, half_h:, :], pb, st)
 
-                moe_out_4 = torch.empty((T, ws, lH, moe.d_head), dtype=inp.dtype, device=inp.device)
-                moe_out_4[:, :, :half_h] = out_A
-                moe_out_4[:, :, half_h:] = out_B
-                del out_A, out_B
                 moe_out = moe_out_4.reshape(T, -1)
                 del moe_out_4
                 prof["moe_pipelined"] += _tick() - t0
@@ -1087,10 +1142,15 @@ class SparkMagi2Transformer(nn.Module):
                 prof["moe_a2a_in"] += _tick() - t0
 
                 t0 = _tick()
+                use_w4a4_L = (
+                    self.moe_w4a4
+                    and step_idx >= self.moe_w4a4_warmup_steps
+                    and layer.layer_idx not in self.moe_w4a4_skip_layers
+                )
                 if on_moe_local_start is not None:
                     on_moe_local_start()
                 try:
-                    moe_h = moe.forward_local_heads(heads)
+                    moe_h = moe.forward_local_heads(heads, use_w4a4=use_w4a4_L)
                 finally:
                     if on_moe_local_end is not None:
                         on_moe_local_end()
@@ -1118,7 +1178,13 @@ class SparkMagi2Transformer(nn.Module):
             prof["moe_merge_sh"] += _tick() - t0
         else:
             t0 = _tick()
-            mlp_out = _chunked_mlp_forward(layer.mlp, inp, ctx.sizes, swiglu_fn=layer.swiglu_fn)
+            if on_moe_local_start is not None:
+                on_moe_local_start()
+            try:
+                mlp_out = _chunked_mlp_forward(layer.mlp, inp, ctx.sizes, swiglu_fn=layer.swiglu_fn)
+            finally:
+                if on_moe_local_end is not None:
+                    on_moe_local_end()
             prof["mm_mlp"] += _tick() - t0
         del inp
 

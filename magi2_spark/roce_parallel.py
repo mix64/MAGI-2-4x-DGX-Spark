@@ -205,6 +205,84 @@ class RoCEParallelGroup:
             return False
         return 4 * _align64(peer_bytes) <= self._a2a_cap
 
+    def stage_a2a_send_4way_t_ws(self, src_t_ws: torch.Tensor) -> tuple[int, int]:
+        """Directly copy `[T, 4, ...]` slice (transposing dims 0,1) into RDMA send buffer in 1 pass (zero temp!)."""
+        if self.backend != "spark_ring":
+            raise RuntimeError("stage_a2a_send_4way_t_ws is only available on spark_ring backend")
+        assert src_t_ws.shape[1] == self.world_size
+        t = src_t_ws.shape[0]
+        rest = src_t_ws.shape[2:]
+        peer_elems = t
+        for d in rest:
+            peer_elems *= d
+        peer_bytes = peer_elems * src_t_ws.element_size()
+        stride = _align64(peer_bytes)
+        assert 4 * stride <= self._a2a_cap
+        snd_typed = self._a2a_snd[: 4 * stride].view(4, stride)[:, :peer_bytes].view(src_t_ws.dtype).view(
+            self.world_size, t, *rest
+        )
+        snd_typed.copy_(src_t_ws.transpose(0, 1))
+        return peer_bytes, stride
+
+    def read_a2a_recv_into_t_ws(
+        self,
+        dst_t_ws: torch.Tensor,
+        peer_bytes: int,
+        stride: int,
+    ) -> None:
+        """Directly copy received `[4, T, ...]` RDMA buffer into `[T, 4, ...]` slice in 1 pass (zero temp!)."""
+        if self.backend != "spark_ring":
+            raise RuntimeError("read_a2a_recv_into_t_ws is only available on spark_ring backend")
+        t = dst_t_ws.shape[0]
+        rest = dst_t_ws.shape[2:]
+        rcv_typed = self._a2a_rcv[: 4 * stride].view(4, stride)[:, :peer_bytes].view(dst_t_ws.dtype).view(
+            self.world_size, t, *rest
+        )
+        dst_t_ws.copy_(rcv_typed.transpose(0, 1))
+
+    def get_a2a_send_view_4way(
+        self, shape: tuple[int, ...], dtype: torch.dtype
+    ) -> Optional[tuple[torch.Tensor, int, int]]:
+        """Return a contiguous `[4, ...]` view directly inside `_a2a_snd` if it fits (zero-copy staging!)."""
+        if self.backend != "spark_ring" or shape[0] != self.world_size:
+            return None
+        peer_elems = 1
+        for d in shape[1:]:
+            peer_elems *= d
+        elem_size = torch.empty((), dtype=dtype).element_size()
+        peer_bytes = peer_elems * elem_size
+        stride = _align64(peer_bytes)
+        if 4 * stride > self._a2a_cap:
+            return None
+        if stride == peer_bytes:
+            view = self._a2a_snd[: 4 * stride].view(dtype).view(shape)
+            return view, peer_bytes, stride
+        return None
+
+    def a2a_in_split_qkv_direct(
+        self,
+        peer_bytes: int,
+        stride: int,
+        rows: int,
+        h_loc: int,
+        g_loc: int,
+        D: int,
+        dtype: torch.dtype,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Run RDMA A2A on pre-staged `_a2a_snd` and split directly from `_a2a_rcv` into `(q_h, k_h, v_h)`."""
+        self.ring.all_to_all(peer_bytes, stride, sync_cuda=True)
+        tot_s = self.world_size * rows
+        pack_h = h_loc + 2 * g_loc
+        rcv = self._a2a_rcv[: 4 * stride].view(4, stride)[:, :peer_bytes].view(dtype).view(tot_s, pack_h, D)
+        dev = self._a2a_rcv.device
+        q_h = torch.empty((tot_s, h_loc, D), dtype=dtype, device=dev)
+        k_h = torch.empty((tot_s, g_loc, D), dtype=dtype, device=dev)
+        v_h = torch.empty((tot_s, g_loc, D), dtype=dtype, device=dev)
+        q_h.copy_(rcv[:, :h_loc])
+        k_h.copy_(rcv[:, h_loc : h_loc + g_loc])
+        v_h.copy_(rcv[:, h_loc + g_loc :])
+        return q_h, k_h, v_h
+
     def stage_a2a_send_4way(self, send_4: torch.Tensor) -> tuple[int, int]:
         """Copy pre-packed `[4, ...]` tensor into RDMA send buffer on caller's CUDA stream."""
         if self.backend != "spark_ring":

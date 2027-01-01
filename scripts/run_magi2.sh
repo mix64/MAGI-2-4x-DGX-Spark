@@ -4,9 +4,12 @@
 #   and runs Text/Ref Encode -> 4-node DiT Denoising -> TurboVAED + EAR_VAE Decode in one launch.
 #
 # Runtime Attention & Solver env vars (all configurable per run):
-#   MAGI2_COMM_BACKEND=auto|nccl|spark_ring        (default: auto)
-#   MAGI2_ATTN_BACKEND=sage2++|flash               (default: sage2++; flash = no attention acceleration)
-#   MAGI2_ATTN_FULL_PREC_LAYERS=0,1,38,39          (default: 0,1,38,39)
+#   MAGI2_COMM_BACKEND=auto|nccl|spark_ring                (default: auto)
+#   MAGI2_RESOLUTION=720p|540p|480p                        (default: 720p; --resolution overrides)
+#   MAGI2_ATTN_BACKEND=spark_attn|sage2++|sol_attn2|flash  (default: spark_attn)
+#   MAGI2_ATTN_FULL_PREC_LAYERS=0,1,38,39                  (default: 0,1,38,39)
+#   MAGI2_MOE_W4A4=1|0                                     (default: 1; native sm_121a W4A4 NVFP4 MoE)
+#   MAGI2_MOE_W4A4_WARMUP_STEPS=2                          (default: 2; initial W4A16 steps)
 #   MAGI2_SOLVER=euler|ab2                         (default: euler; ab2 = optional 2nd-order Adams-Bashforth)
 #   MAGI2_STEPS=16|12|10                           (default: 16; use 12 or 10 with optional ab2; --steps overrides)
 #   MAGI2_ATTN_Q_CHUNK=32768                       (default: 32768)
@@ -57,7 +60,7 @@ PROMPT_FILE=""
 IMAGE=""
 REF_GROUPS="[]"
 SECONDS_LEN="5.0"
-RESOLUTION="540p"
+RESOLUTION="${MAGI2_RESOLUTION:-720p}"
 ASPECT_RATIO="16:9"
 FPS="12.5"
 SEED="42"
@@ -132,16 +135,30 @@ RUN_ID="$(date +%Y%m%d_%H%M%S)_$$_s${SEED}"
 LATENT_PT="${WORK_DIR}/latent_${RUN_ID}.pt"
 trap 'rm -f "$LATENT_PT"' EXIT
 
-echo "=== [Stage 1/2: 4-Node MAGI-2 NVFP4 + Qwen3.5-27B TP=4] attn=${MAGI2_ATTN_BACKEND:-sage2++}, solver=${MAGI2_SOLVER:-euler}, steps=${EFFECTIVE_STEPS} ==="
+echo "=== [Stage 1/2: 4-Node MAGI-2 NVFP4 + Qwen3.5-27B TP=4] res=${RESOLUTION}, attn=${MAGI2_ATTN_BACKEND:-spark_attn}, moe_w4a4=${MAGI2_MOE_W4A4:-1}(w=${MAGI2_MOE_W4A4_WARMUP_STEPS:-2}), solver=${MAGI2_SOLVER:-euler}, steps=${EFFECTIVE_STEPS} ==="
 ENV_FWD=(
   "MASTER_ADDR=${MASTER_ADDR}"
   "MASTER_PORT=${MASTER_PORT}"
   "MAGI2_SRC=${MAGI2_SRC}"
   "MAGI2_COMM_BACKEND=${MAGI2_COMM_BACKEND}"
   "SPARK_RING_DIR=${SPARK_RING_DIR}"
-  "MAGI2_ATTN_BACKEND=${MAGI2_ATTN_BACKEND:-sage2++}"
+  "MAGI2_RESOLUTION=${RESOLUTION}"
+  "MAGI2_ATTN_BACKEND=${MAGI2_ATTN_BACKEND:-spark_attn}"
   "MAGI2_ATTN_FULL_PREC_LAYERS=${MAGI2_ATTN_FULL_PREC_LAYERS-0,1,38,39}"
   "MAGI2_ATTN_Q_CHUNK=${MAGI2_ATTN_Q_CHUNK:-32768}"
+  "MAGI2_ATTN_WARMUP_STEPS=${MAGI2_ATTN_WARMUP_STEPS-}"
+  "MAGI2_ATTN_WARMUP_BACKEND=${MAGI2_ATTN_WARMUP_BACKEND:-flash}"
+  "MAGI2_SOL1_TAU=${MAGI2_SOL1_TAU:-1.0}"
+  "MAGI2_SOL2_BETA=${MAGI2_SOL2_BETA:-1.2}"
+  "MAGI2_SOL2_LSE_OFFSET=${MAGI2_SOL2_LSE_OFFSET:-1.18}"
+  "MAGI2_SOL2_LIB_DIR=${MAGI2_SOL2_LIB_DIR-}"
+  "MAGI2_SPARK_MODE=${MAGI2_SPARK_MODE:-reweight_only}"
+  "MAGI2_SPARK_TOPK=${MAGI2_SPARK_TOPK:-0.20}"
+  "MAGI2_ATTN_EXTRA_PYTHONPATH=${MAGI2_ATTN_EXTRA_PYTHONPATH-}"
+  "MAGI2_MOE_W4A4=${MAGI2_MOE_W4A4:-1}"
+  "MAGI2_MOE_W4A4_WARMUP_STEPS=${MAGI2_MOE_W4A4_WARMUP_STEPS:-2}"
+  "MAGI2_MOE_W4A4_SKIP_LAYERS=${MAGI2_MOE_W4A4_SKIP_LAYERS-}"
+  "MAGI2_MOE_W4A4_LIB=${MAGI2_MOE_W4A4_LIB-}"
   "MAGI2_SOLVER=${MAGI2_SOLVER:-euler}"
   "MAGI2_STEPS=${EFFECTIVE_STEPS}"
   "MAGI2_LOG_MIN_LSE=${MAGI2_LOG_MIN_LSE:-0}"

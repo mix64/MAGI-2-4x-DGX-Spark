@@ -14,6 +14,9 @@ Native consumer for `DAGroup-PKU/RBA-MAGI-2-NVFP4` (`format='rba_sm120_nvfp4_v1'
 
 from __future__ import annotations
 
+import ctypes
+import os
+from pathlib import Path
 from typing import Callable, Optional
 
 import torch
@@ -22,7 +25,59 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from .chunked_ops import swiglu7_pair, triton_swiglu7_fused, triton_weighted_scatter_add
+from .chunked_ops import (
+    swiglu7_pair,
+    triton_gather_reduce_topk,
+    triton_swiglu7_fused,
+    triton_weighted_scatter_add,
+)
+
+_W4A4_LIB_CACHE: Optional[ctypes.CDLL] = None
+_DEFAULT_W4A4_LIB_PATHS = (
+    "/srv/local/magi2/attn_backends/libw4a4_moe.so",
+    str(Path(__file__).resolve().parent / "csrc" / "libw4a4_moe.so"),
+    "/srv/local/tmp/nvfp4_w4a4/libw4a4_moe_v2b.so",
+)
+
+
+def _get_w4a4_lib() -> ctypes.CDLL:
+    global _W4A4_LIB_CACHE
+    if _W4A4_LIB_CACHE is not None:
+        return _W4A4_LIB_CACHE
+    env_p = os.environ.get("MAGI2_MOE_W4A4_LIB", "").strip()
+    candidates = [env_p] if env_p else list(_DEFAULT_W4A4_LIB_PATHS)
+    lib_path = None
+    for p in candidates:
+        if p and os.path.isfile(p):
+            lib_path = p
+            break
+    if lib_path is None:
+        raise FileNotFoundError(
+            f"Native sm_121a W4A4 MoE library not found in {candidates}. "
+            "Build magi2_spark/csrc/w4a4_moe_sm121.cu to libw4a4_moe.so first."
+        )
+    lib = ctypes.CDLL(lib_path)
+    lib.launch_w4a4_moe_group_512_2048.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_int, ctypes.c_int,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    lib.launch_w4a4_moe_group_512_2048.restype = ctypes.c_int
+    _W4A4_LIB_CACHE = lib
+    return lib
+
+
+@triton.jit
+def _decode_e2m1_arith(u_u8):
+    """Branch-minimal bitcast decode of NVFP4 E2M1 nibbles -> float32 (bit-exact)."""
+    u = u_u8.to(tl.uint32)
+    m = u & 7
+    sign = (u & 8) << 28
+    norm = ((126 + (m >> 1)) << 23) | ((m & 1) << 22)
+    mag_bits = tl.where(m >= 2, norm, tl.where(m == 1, 0x3F000000, 0))
+    return (sign | mag_bits).to(tl.float32, bitcast=True)
 
 
 @triton.jit
@@ -66,33 +121,8 @@ def _nvfp4_dequant_batch_t_kernel(
     qw_off = n_idx[:, None] * (K // 2) + (k_tile * 32 + byte_k[None, :])
     b_u8 = tl.load(qw_base + qw_off)
 
-    lo_u = (b_u8 & 0x0F).to(tl.int32)
-    hi_u = ((b_u8 >> 4) & 0x0F).to(tl.int32)
-
-    lo_m = lo_u & 7
-    lo_s = tl.where((lo_u & 8) != 0, -1.0, 1.0)
-    lo_v = tl.where(
-        lo_m == 0, 0.0,
-        tl.where(lo_m == 1, 0.5,
-        tl.where(lo_m == 2, 1.0,
-        tl.where(lo_m == 3, 1.5,
-        tl.where(lo_m == 4, 2.0,
-        tl.where(lo_m == 5, 3.0,
-        tl.where(lo_m == 6, 4.0, 6.0)))))))
-
-    hi_m = hi_u & 7
-    hi_s = tl.where((hi_u & 8) != 0, -1.0, 1.0)
-    hi_v = tl.where(
-        hi_m == 0, 0.0,
-        tl.where(hi_m == 1, 0.5,
-        tl.where(hi_m == 2, 1.0,
-        tl.where(hi_m == 3, 1.5,
-        tl.where(hi_m == 4, 2.0,
-        tl.where(hi_m == 5, 3.0,
-        tl.where(hi_m == 6, 4.0, 6.0)))))))
-
-    lo_w = (lo_s * lo_v * s_byte).to(out_ptr.dtype.element_ty)
-    hi_w = (hi_s * hi_v * s_byte).to(out_ptr.dtype.element_ty)
+    lo_w = (_decode_e2m1_arith(b_u8 & 0x0F) * s_byte).to(out_ptr.dtype.element_ty)
+    hi_w = (_decode_e2m1_arith((b_u8 >> 4) & 0x0F) * s_byte).to(out_ptr.dtype.element_ty)
 
     k_even = k_tile * 64 + byte_k * 2
     k_odd = k_even + 1
@@ -129,6 +159,51 @@ class SharedNVFP4Scratch:
         self.dn_w = torch.empty((max_batch, d_expert, d_head), dtype=dtype, device=device)
         self.rows = torch.empty((max_batch_tokens, d_head), dtype=dtype, device=device)
         self.hid = torch.empty((max_batch_tokens, d_expert), dtype=dtype, device=device)
+        # Lazily-sized buffers for atomic-free gather-reduce (1 head at a time)
+        self._x_h: Optional[torch.Tensor] = None
+        self._y_all: Optional[torch.Tensor] = None
+        self._arange_sk: Optional[torch.Tensor] = None
+        # Lazily-sized NVFP4 W4A4 scratch buffers (~44 MiB only when W4A4 enabled)
+        self._w4a4_x_q: Optional[torch.Tensor] = None
+        self._w4a4_x_s: Optional[torch.Tensor] = None
+        self._w4a4_hid_q: Optional[torch.Tensor] = None
+        self._w4a4_hid_s: Optional[torch.Tensor] = None
+        self._w4a4_task_buf: Optional[torch.Tensor] = None
+        self._w4a4_max_tasks: int = 0
+
+    def get_w4a4_scratch(
+        self, max_m: int, max_b: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        dev = self.rows.device
+        cap_m = max(max_m, self.max_batch_tokens)
+        if self._w4a4_x_q is None or self._w4a4_x_q.shape[0] < cap_m:
+            self._w4a4_x_q = torch.empty((cap_m, self.d_head // 2), dtype=torch.uint8, device=dev)
+            self._w4a4_x_s = torch.empty((cap_m, self.d_head // 16), dtype=torch.uint8, device=dev)
+            self._w4a4_hid_q = torch.empty((cap_m, self.d_expert // 2), dtype=torch.uint8, device=dev)
+            self._w4a4_hid_s = torch.empty((cap_m, self.d_expert // 16), dtype=torch.uint8, device=dev)
+        need_tasks = (cap_m + 127) // 128 + max_b + 16
+        if self._w4a4_task_buf is None or self._w4a4_max_tasks < need_tasks:
+            self._w4a4_max_tasks = need_tasks
+            self._w4a4_task_buf = torch.empty(3 * need_tasks + 1, dtype=torch.int32, device=dev)
+        return (
+            self._w4a4_x_q,
+            self._w4a4_x_s,
+            self._w4a4_hid_q,
+            self._w4a4_hid_s,
+            self._w4a4_task_buf,
+            self._w4a4_max_tasks,
+        )
+
+    def get_head_scratch(self, S: int, top_k: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        dev = self.rows.device
+        if self._x_h is None or self._x_h.shape[0] < S:
+            self._x_h = torch.empty((S, self.d_head), dtype=self.dtype, device=dev)
+        sk = S * top_k
+        if self._y_all is None or self._y_all.shape[0] < sk:
+            self._y_all = torch.empty((sk, self.d_head), dtype=self.dtype, device=dev)
+        if self._arange_sk is None or self._arange_sk.shape[0] < sk:
+            self._arange_sk = torch.arange(sk, dtype=torch.int32, device=dev)
+        return self._x_h[:S], self._y_all[:sk], self._arange_sk[:sk]
 
 
 class NVFP4MultiHeadMoE(nn.Module):
@@ -216,14 +291,14 @@ class NVFP4MultiHeadMoE(nn.Module):
 
     def _route_heads_bmm(
         self, heads: torch.Tensor, head_offset: int = 0, chunk_size: int = 32768
-    ) -> tuple[list[torch.Tensor], list[torch.Tensor], list[list[int]]]:
-        """Batched routing across `lH_sub` local heads `[head_offset : head_offset + lH_sub]` + ONE bincount sync."""
+    ) -> tuple[list[torch.Tensor], list[torch.Tensor], torch.Tensor, list[list[int]], torch.Tensor]:
+        """Batched routing across `lH_sub` local heads with fast int16 sort + zero-H2D GPU cumsum offs."""
         S, lH_sub, d = heads.shape
         dev = heads.device
         rw_sub = self.router_weight_t[head_offset : head_offset + lH_sub]
         rb_sub = self.router_bias[head_offset : head_offset + lH_sub]
         probs_all = torch.empty((lH_sub, S, self.top_k), dtype=torch.float32, device=dev)
-        ids_all = torch.empty((lH_sub, S, self.top_k), dtype=torch.int64, device=dev)
+        ids_all = torch.empty((lH_sub, S, self.top_k), dtype=torch.int16, device=dev)
         for start in range(0, S, chunk_size):
             end = min(start + chunk_size, S)
             xh = heads[start:end].transpose(0, 1).float()
@@ -231,21 +306,26 @@ class NVFP4MultiHeadMoE(nn.Module):
             biased = scores + rb_sub[:, None, :]
             top_ids = biased.topk(self.top_k, dim=-1).indices
             top_probs = F.normalize(scores.gather(-1, top_ids), p=1, dim=-1, eps=1e-12) * self.route_scale
-            ids_all[:, start:end] = top_ids
+            ids_all[:, start:end] = top_ids.to(torch.int16)
             probs_all[:, start:end] = top_probs
 
+        _, _, arange_sk = self.scratch.get_head_scratch(S, self.top_k)
         all_tokens: list[torch.Tensor] = []
-        all_weights: list[torch.Tensor] = []
+        all_inv: list[torch.Tensor] = []
         all_counts_t: list[torch.Tensor] = []
         for h in range(lH_sub):
             flat = ids_all[h].flatten()
-            order = torch.argsort(flat, stable=True)
+            _, order = torch.sort(flat, stable=False)
             all_tokens.append(order // self.top_k)
-            all_weights.append(probs_all[h].flatten()[order])
-            all_counts_t.append(torch.bincount(flat, minlength=self.num_experts))
-        del probs_all, ids_all
-        all_counts = torch.stack(all_counts_t, dim=0).cpu().tolist()
-        return all_tokens, all_weights, all_counts
+            inv = torch.empty(S * self.top_k, dtype=torch.int32, device=dev)
+            inv.scatter_(0, order, arange_sk)
+            all_inv.append(inv.view(S, self.top_k))
+            all_counts_t.append(torch.bincount(flat.to(torch.int32), minlength=self.num_experts))
+        del ids_all
+        counts_gpu = torch.stack(all_counts_t, dim=0)
+        all_counts = counts_gpu.cpu().tolist()
+        counts_cumsum_gpu = counts_gpu.to(torch.int32).cumsum(dim=1, dtype=torch.int32)
+        return all_tokens, all_inv, probs_all, all_counts, counts_cumsum_gpu
 
     def _dequant_contiguous_range(self, start_idx: int, end_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
         """Bit-exact Triton NVFP4 -> BF16 dequantization for `[start_idx, end_idx)` with zero H2D pointer sync."""
@@ -282,18 +362,78 @@ class NVFP4MultiHeadMoE(nn.Module):
     def _run_contiguous_group(
         self,
         x_h: torch.Tensor,
-        out_h: torch.Tensor,
+        y_all_dst: torch.Tensor,
         tokens: torch.Tensor,
-        weights: torch.Tensor,
         tok_start: int,
         e_start_global: int,
         e_end_global: int,
-        sub_counts: list[int],
+        offs: torch.Tensor,
         sub_total: int,
         cap_tokens: int,
         token_subchunk: int,
+        use_w4a4: bool = False,
     ) -> None:
-        dev = x_h.device
+        if use_w4a4 and self.d_head == 512 and self.d_expert == 2048 and x_h.dtype == torch.bfloat16:
+            lib = _get_w4a4_lib()
+            stream = torch.cuda.current_stream(x_h.device).cuda_stream
+            nb = e_end_global - e_start_global
+            x_q, x_s, hid_q, hid_s, task_buf, max_tasks = self.scratch.get_w4a4_scratch(
+                min(sub_total, cap_tokens), nb
+            )
+            if nb == 1 and sub_total > cap_tokens:
+                step_sub = min(token_subchunk, cap_tokens)
+                for sub in range(0, sub_total, step_sub):
+                    sub_end = min(sub + step_sub, sub_total)
+                    m = sub_end - sub
+                    tok_idx = tokens[tok_start + sub : tok_start + sub_end]
+                    offs_1 = torch.tensor([m], dtype=torch.int32, device=x_h.device)
+                    rc = lib.launch_w4a4_moe_group_512_2048(
+                        x_h.data_ptr(),
+                        tok_idx.data_ptr(),
+                        offs_1.data_ptr(),
+                        1,
+                        m,
+                        self._gu_q_ptrs[e_start_global:e_end_global].data_ptr(),
+                        self._gu_s_ptrs[e_start_global:e_end_global].data_ptr(),
+                        self._dn_q_ptrs[e_start_global:e_end_global].data_ptr(),
+                        self._dn_s_ptrs[e_start_global:e_end_global].data_ptr(),
+                        x_q.data_ptr(),
+                        x_s.data_ptr(),
+                        hid_q.data_ptr(),
+                        hid_s.data_ptr(),
+                        task_buf.data_ptr(),
+                        max_tasks,
+                        y_all_dst[tok_start + sub : tok_start + sub_end].data_ptr(),
+                        stream,
+                    )
+                    if rc != 0:
+                        raise RuntimeError(f"W4A4 MoE kernel failed with CUDA error {rc}")
+                return
+
+            tok_idx = tokens[tok_start : tok_start + sub_total]
+            rc = lib.launch_w4a4_moe_group_512_2048(
+                x_h.data_ptr(),
+                tok_idx.data_ptr(),
+                offs.data_ptr(),
+                nb,
+                sub_total,
+                self._gu_q_ptrs[e_start_global:e_end_global].data_ptr(),
+                self._gu_s_ptrs[e_start_global:e_end_global].data_ptr(),
+                self._dn_q_ptrs[e_start_global:e_end_global].data_ptr(),
+                self._dn_s_ptrs[e_start_global:e_end_global].data_ptr(),
+                x_q.data_ptr(),
+                x_s.data_ptr(),
+                hid_q.data_ptr(),
+                hid_s.data_ptr(),
+                task_buf.data_ptr(),
+                max_tasks,
+                y_all_dst[tok_start : tok_start + sub_total].data_ptr(),
+                stream,
+            )
+            if rc != 0:
+                raise RuntimeError(f"W4A4 MoE kernel failed with CUDA error {rc}")
+            return
+
         gu_w, dn_w = self._dequant_contiguous_range(e_start_global, e_end_global)
 
         if (e_end_global - e_start_global) == 1 and sub_total > cap_tokens:
@@ -304,31 +444,24 @@ class NVFP4MultiHeadMoE(nn.Module):
                 sub_end = min(sub + step_sub, sub_total)
                 m = sub_end - sub
                 tok_idx = tokens[tok_start + sub : tok_start + sub_end]
-                w_tok = weights[tok_start + sub : tok_start + sub_end]
                 rows = self.scratch.rows[:m]
                 torch.index_select(x_h, 0, tok_idx, out=rows)
                 gu_out = torch.mm(rows, w_gu_2d)
                 hid = self.scratch.hid[:m]
                 triton_swiglu7_fused(gu_out, out=hid)
                 del gu_out
-                y_out = self.scratch.rows[:m]
-                torch.mm(hid, w_dn_2d, out=y_out)
-                triton_weighted_scatter_add(out_h, tok_idx, y_out, w_tok)
+                torch.mm(hid, w_dn_2d, out=y_all_dst[tok_start + sub : tok_start + sub_end])
             return
 
         tok_idx = tokens[tok_start : tok_start + sub_total]
-        w_tok = weights[tok_start : tok_start + sub_total]
         rows = self.scratch.rows[:sub_total]
         torch.index_select(x_h, 0, tok_idx, out=rows)
-        offs = torch.tensor(sub_counts, dtype=torch.int32, device=dev).cumsum(0, dtype=torch.int32)
         gu_out = torch._grouped_mm(rows, gu_w, offs=offs)
         hid = self.scratch.hid[:sub_total]
         triton_swiglu7_fused(gu_out, out=hid)
         del gu_out
         y_out = torch._grouped_mm(hid, dn_w, offs=offs)
-        if not y_out.is_contiguous():
-            y_out = y_out.contiguous()
-        triton_weighted_scatter_add(out_h, tok_idx, y_out, w_tok)
+        y_all_dst[tok_start : tok_start + sub_total].copy_(y_out)
 
     def forward_local_heads(
         self,
@@ -336,25 +469,26 @@ class NVFP4MultiHeadMoE(nn.Module):
         head_offset: int = 0,
         max_batch_tokens: Optional[int] = None,
         token_subchunk: int = 16384,
+        use_w4a4: Optional[bool] = None,
     ) -> torch.Tensor:
-        """Process local heads `[head_offset : head_offset + lH_sub]` via Triton NVFP4 dequant + `torch._grouped_mm`."""
+        """Process local heads `[head_offset : head_offset + lH_sub]` via W4A16 Triton or W4A4 sm_121a NVFP4."""
         S, lH_sub, d = heads.shape
         dev = heads.device
         out = torch.empty((S, lH_sub, d), dtype=heads.dtype, device=dev)
         cap_tokens = min(max_batch_tokens, self.scratch.max_batch_tokens) if max_batch_tokens else self.scratch.max_batch_tokens
+        w4a4_enabled = (os.environ.get("MAGI2_MOE_W4A4", "1") == "1") if use_w4a4 is None else bool(use_w4a4)
 
-        all_tokens, all_weights, all_counts = self._route_heads_bmm(heads, head_offset=head_offset)
+        all_tokens, all_inv, probs_all, all_counts, counts_cumsum_gpu = self._route_heads_bmm(
+            heads, head_offset=head_offset
+        )
 
         max_batch = self.scratch.max_batch
-        work_dtype = self.scratch.dtype
-        x_h = torch.empty((S, d), dtype=work_dtype, device=dev)
-        out_h = torch.empty((S, d), dtype=torch.float32, device=dev)
+        x_h, y_all, _ = self.scratch.get_head_scratch(S, self.top_k)
         for h in range(lH_sub):
             x_h.copy_(heads[:, h])
-            out_h.zero_()
             tokens = all_tokens[h]
-            weights = all_weights[h]
             counts = all_counts[h]
+            cs_h = counts_cumsum_gpu[h]
             h_off = (head_offset + h) * self.num_experts
 
             tok_start = 0
@@ -375,34 +509,37 @@ class NVFP4MultiHeadMoE(nn.Module):
                     b1 = e
                 while b1 > b0 and counts[b1 - 1] == 0:
                     b1 -= 1
+                offs = cs_h[b0:b1] - (cs_h[b0 - 1] if b0 > 0 else 0)
                 self._run_contiguous_group(
                     x_h,
-                    out_h,
+                    y_all,
                     tokens,
-                    weights,
                     tok_start,
                     h_off + b0,
                     h_off + b1,
-                    counts[b0:b1],
+                    offs,
                     sub_total,
                     cap_tokens,
                     token_subchunk,
+                    use_w4a4=w4a4_enabled,
                 )
                 tok_start += sub_total
 
-            out[:, h].copy_(out_h)
+            triton_gather_reduce_topk(y_all, all_inv[h], probs_all[h], out[:, h])
 
-        del x_h, out_h, all_tokens, all_weights
+        del all_tokens, all_inv, probs_all
         return out
 
-    def forward(self, x: torch.Tensor, parallel_group, on_local_start=None, on_local_end=None) -> torch.Tensor:
+    def forward(
+        self, x: torch.Tensor, parallel_group, on_local_start=None, on_local_end=None, use_w4a4: Optional[bool] = None
+    ) -> torch.Tensor:
         s = x.shape[0]
         heads = x.view(s, self.num_heads, self.d_head)
         heads = parallel_group.seq_to_head(heads)
         if on_local_start is not None:
             on_local_start()
         try:
-            out = self.forward_local_heads(heads)
+            out = self.forward_local_heads(heads, use_w4a4=use_w4a4)
         finally:
             if on_local_end is not None:
                 on_local_end()

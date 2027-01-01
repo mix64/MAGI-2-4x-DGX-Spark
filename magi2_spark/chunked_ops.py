@@ -182,6 +182,58 @@ def triton_weighted_scatter_add(
 
 
 @triton.jit
+def _gather_reduce_topk_strided_kernel(
+    y_ptr,
+    inv_ptr,
+    w_ptr,
+    out_ptr,
+    out_stride_s,
+    S,
+    K_TOP: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+):
+    """Atomic-free deterministic top-k weighted gather-reduce directly into strided BF16 output."""
+    t = tl.program_id(0).to(tl.int64)
+    db = tl.program_id(1)
+    offs = db * BLOCK_D + tl.arange(0, BLOCK_D)
+    mask = offs < D
+    acc = tl.zeros([BLOCK_D], dtype=tl.float32)
+    for k in tl.static_range(K_TOP):
+        src = tl.load(inv_ptr + t * K_TOP + k).to(tl.int64)
+        w = tl.load(w_ptr + t * K_TOP + k).to(tl.float32)
+        y = tl.load(y_ptr + src * D + offs, mask=mask, other=0.0).to(tl.float32)
+        acc += y * w
+    tl.store(out_ptr + t * out_stride_s + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
+
+
+def triton_gather_reduce_topk(
+    y_sorted: torch.Tensor,
+    inv_order_2d: torch.Tensor,
+    top_probs: torch.Tensor,
+    out_head: torch.Tensor,
+) -> None:
+    """Atomic-free deterministic `out_head[t] = sum_k y_sorted[inv_order_2d[t, k]] * top_probs[t, k]`."""
+    S, K_top = inv_order_2d.shape
+    D = y_sorted.shape[1]
+    if S == 0:
+        return
+    BLOCK_D = 512 if D >= 512 else 256
+    _gather_reduce_topk_strided_kernel[(S, triton.cdiv(D, BLOCK_D))](
+        y_sorted,
+        inv_order_2d,
+        top_probs,
+        out_head,
+        out_head.stride(0),
+        S,
+        K_TOP=K_top,
+        D=D,
+        BLOCK_D=BLOCK_D,
+        num_warps=8,
+    )
+
+
+@triton.jit
 def _mod_rmsnorm_kernel(
     x_ptr,
     w_ptr,

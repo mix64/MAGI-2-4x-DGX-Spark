@@ -268,11 +268,14 @@ def run_generation(
             flush=True,
         )
 
+    cur_step = [0]
+
     def _model_forward(*fwd_args):
         return model(
             *fwd_args,
             video_tokens=video_tokens,
             audio_end_token=audio_end_token,
+            step_idx=cur_step[0],
         )
 
     torch.cuda.reset_peak_memory_stats(device)
@@ -283,6 +286,7 @@ def run_generation(
     prev_dt_a: float = 0.0
     with torch.no_grad():
         for i in range(steps):
+            cur_step[0] = i
             ts_step = time.perf_counter()
             video_t_arg = torch.full((T,), float(video_ts[i]), device=device, dtype=torch.float32)
             if first_frame is not None:
@@ -365,7 +369,11 @@ def main() -> None:
     parser.add_argument("--image", default=None)
     parser.add_argument("--reference-groups", default="[]")
     parser.add_argument("--seconds", type=float, default=5.0)
-    parser.add_argument("--resolution", choices=[*EXTRA_SIZES, *SIZES], default="540p")
+    parser.add_argument(
+        "--resolution",
+        choices=[*EXTRA_SIZES, *SIZES],
+        default=os.environ.get("MAGI2_RESOLUTION", "720p"),
+    )
     parser.add_argument("--aspect-ratio", choices=list(ASPECT_RATIOS), default="16:9")
     parser.add_argument("--fps", type=float, choices=list(FRAME_RATES), default=12.5)
     parser.add_argument("--seed", type=int, default=42)
@@ -438,8 +446,14 @@ def main() -> None:
     model = None
     try:
         if rank == 0:
+            moe_mode = (
+                f"w4a4(warmup={os.environ.get('MAGI2_MOE_W4A4_WARMUP_STEPS', '2')})"
+                if os.environ.get("MAGI2_MOE_W4A4", "1") == "1"
+                else "w4a16"
+            )
             print(
-                f"[Init] Comm ready (comm={pg.backend}) | attn={attn_cfg.backend} solver={args.solver} | "
+                f"[Init] Comm ready (comm={pg.backend}) | res={args.resolution} ({width}x{height}) "
+                f"attn={attn_cfg.backend} moe={moe_mode} solver={args.solver} | "
                 f"MemAvail={mem_available_gib():.1f} GiB",
                 flush=True,
             )

@@ -9,9 +9,9 @@ Uses [`DAGroup-PKU/RBA-MAGI-2-NVFP4`](https://huggingface.co/DAGroup-PKU/RBA-MAG
 ## Overview
 
 - **Co-resident DiT + Text Encoder**: Keeps MAGI-2 NVFP4 DiT (~73.4 GiB/node) and BF16 Qwen3.5-27B TP=4 (~12.9 GiB/node) loaded together across all 4 nodes (peak ~88.2 GiB/node at 540p 5 s). After denoising finishes and releases memory, VAE decoding runs in a separate rank-0 process (`TurboVAED` or `Wan2.2 VAE` + `EAR_VAE`).
-- **PyTorch + Triton NVFP4 W4A16 MoE**: Dequantizes NVFP4 MoE weights to BF16 on the fly and runs `torch._grouped_mm`. Non-expert weights (layers 0, 1, 38, 39, Dense/Attention, routers, norms, adapters, sinks, VAEs) remain unquantized in BF16/FP32.
+- **Native `sm_121a` W4A4 NVFP4 MoE**: Custom Blackwell CUDA kernel (`mma.sync.aligned.m16n8k64.kind::mxf4nvf4`) fusing `index_select + NVFP4 quant` → `Gate+Up GEMM + SwiGLU7 + NVFP4 quant` → `Down GEMM` directly on `rba_sm120_nvfp4_v1` weights (with 2-step W4A16 warmup by default; `MAGI2_MOE_W4A4=0` falls back to Triton W4A16 BF16 `_grouped_mm`). Non-expert weights remain unquantized in BF16/FP32.
 - **Collectives**: Works out of the box with standard PyTorch NCCL (`MAGI2_COMM_BACKEND=nccl`). Optionally supports an external `libibverbs` RoCE ring (`SPARK_RING_DIR`) on switchless 200GbE DGX Spark setups.
-- **Switchable attention & solver**: Supports SageAttention 2++ (`sage2++`, default) or PyTorch Flash SDPA (`flash`), and Euler 16 steps (default) or 2nd-order Adams-Bashforth (`ab2`, 10–12 steps).
+- **Switchable attention & solver**: Supports Spark-Attn (`spark_attn`, default, auto 2-step BF16 Flash warmup) plus optional SageAttention 2++ (`sage2++`), Sol-Attn 2 (`sol_attn2`), and exact PyTorch Flash SDPA (`flash`), and Euler 16 steps (default) or 2nd-order Adams-Bashforth (`ab2`, 10–12 steps).
 
 ## Setup
 
@@ -28,7 +28,14 @@ pip install safetensors transformers diffusers einops pydantic \
   huggingface-hub httpx pillow "imageio[ffmpeg]" soundfile
 ```
 
-Build [SageAttention 2++](https://github.com/thu-ml/SageAttention) for `sm_121a` (requires commit `eed55afe` or newer; PyTorch 2.14 headers require `-std=c++20`):
+Build the native `sm_121a` W4A4 NVFP4 Grouped MoE library (all 4 nodes):
+
+```bash
+nvcc -O3 -std=c++20 -gencode=arch=compute_121a,code=sm_121a -Xcompiler -fPIC -shared \
+  magi2_spark/csrc/w4a4_moe_sm121.cu -o magi2_spark/csrc/libw4a4_moe.so
+```
+
+Build [SageAttention 2++](https://github.com/thu-ml/SageAttention) for `sm_121a` (optional backend; requires commit `eed55afe` or newer; PyTorch 2.14 headers require `-std=c++20`):
 
 ```bash
 git clone https://github.com/thu-ml/SageAttention && cd SageAttention
@@ -77,10 +84,10 @@ You can skip this step and point `CKPT_DIR` / `TXT_MODEL_PATH` directly to the r
 ## Usage
 
 ```bash
-# Default: SageAttention 2++ + Euler 16 steps
+# Default: 720p, Spark-Attn (auto warmup=2) + W4A4 NVFP4 MoE (warmup=2) + Euler 16 steps
 bash scripts/run_magi2.sh \
   --prompt "A cinematic drone shot over neon-lit Tokyo streets in gentle rain." \
-  --resolution 540p --fps 12.5 --seconds 5.0 --seed 42 \
+  --fps 12.5 --seconds 5.0 --seed 42 \
   --output ./work/output.mp4
 ```
 
@@ -89,8 +96,10 @@ You can also pass `--prompt-file`, `--image` (I2V), `--reference-groups` (Ref2VA
 Override attention backend or ODE solver per run with environment variables:
 
 ```bash
-# Exact Flash SDPA (no attention quantization)
-MAGI2_ATTN_BACKEND=flash bash scripts/run_magi2.sh --prompt-file "$MAGI2_SRC/assets/sample_000.txt" --output ./work/flash.mp4
+# Optional backends: SageAttention 2++ (highest fidelity), Sol-Attn 2 (NVFP4 fastest), or exact Flash SDPA
+MAGI2_ATTN_BACKEND=sage2++   bash scripts/run_magi2.sh --prompt-file "$MAGI2_SRC/assets/sample_000.txt" --output ./work/sage2pp.mp4
+MAGI2_ATTN_BACKEND=sol_attn2 bash scripts/run_magi2.sh --prompt-file "$MAGI2_SRC/assets/sample_000.txt" --output ./work/sol2.mp4
+MAGI2_ATTN_BACKEND=flash     bash scripts/run_magi2.sh --prompt-file "$MAGI2_SRC/assets/sample_000.txt" --output ./work/flash.mp4
 
 # Faster 2nd-order Adams-Bashforth solver (10–12 steps)
 MAGI2_SOLVER=ab2 MAGI2_STEPS=12 bash scripts/run_magi2.sh --prompt-file "$MAGI2_SRC/assets/sample_000.txt" --output ./work/ab2_12s.mp4
@@ -102,7 +111,12 @@ MAGI2_SOLVER=ab2 MAGI2_STEPS=12 bash scripts/run_magi2.sh --prompt-file "$MAGI2_
 | --- | --- | --- |
 | `MAGI2_COMM_BACKEND` | `auto` | `auto` (`spark_ring` if `SPARK_RING_DIR` is available, else `nccl`), `nccl`, or `spark_ring` |
 | `SPARK_RING_DIR` | *(unset)* | Path to external `native.SparkRing` RoCE module (optional) |
-| `MAGI2_ATTN_BACKEND` | `sage2++` | `sage2++` (INT8 QK + FP8 PV with `return_lse`) or `flash` (PyTorch Flash SDPA) |
+| `MAGI2_RESOLUTION` | `720p` | Default resolution (`720p`, `540p`, or `480p`; `--resolution` overrides) |
+| `MAGI2_ATTN_BACKEND` | `spark_attn` | `spark_attn` (default, BF16 sparse), `sage2++` (INT8/FP8), `sol_attn2` (NVFP4 sparse), or `flash` (exact BF16) |
+| `MAGI2_ATTN_WARMUP_STEPS` | *(auto)* | Initial BF16 Flash warmup steps (auto: `2` for sparse backends, `0` otherwise) |
+| `MAGI2_MOE_W4A4` | `1` | `1` for native `sm_121a` W4A4 NVFP4 MoE, `0` for Triton W4A16 BF16 `_grouped_mm` |
+| `MAGI2_MOE_W4A4_WARMUP_STEPS` | `2` | Initial denoising steps kept on W4A16 before switching to W4A4 |
+| `MAGI2_MOE_W4A4_SKIP_LAYERS` | *(empty)* | Optional comma-separated MoE layer indices kept on W4A16 |
 | `MAGI2_ATTN_FULL_PREC_LAYERS` | `0,1,38,39` | Comma-separated layer indices forced to exact `flash` |
 | `MAGI2_ATTN_Q_CHUNK` | `32768` | Query chunk size to bound peak attention workspace |
 | `MAGI2_SOLVER` | `euler` | `euler` or `ab2` (variable-step 2nd-order Adams-Bashforth) |
@@ -116,19 +130,14 @@ MAGI2_SOLVER=ab2 MAGI2_STEPS=12 bash scripts/run_magi2.sh --prompt-file "$MAGI2_
 
 Measured on 4× DGX Spark (GB10, `sm_121a`) with PyTorch `2.14.1+cu130`, Triton `3.8.0`, SageAttention (`eed55afe`), and a 200GbE RoCE ring (`spark_ring`).
 
-**540p (`896×512`), 12.5 fps, 5.0 s T2V** (`sage2++`, Euler 16 steps, `seed=42`, local NVMe shards):
+**5.0 s T2V, 12.5 fps, Euler 16 steps** (`spark_ring`, local NVMe shards, high-motion anime prompt):
 
-| Stage | Time / Memory |
-| --- | --- |
-| Qwen3.5-27B TP=4 load | 5.1 s (12.94 GiB/node) |
-| MAGI-2 NVFP4 DiT load | 20.3 s (86.33 GiB/node total) |
-| Prompt encode (134 tokens) | 2.8 s |
-| 4-node DiT denoising (16 steps) | 313.5 s (step 1: 24.5 s, steady: 19.2–19.4 s/step) |
-| Peak CUDA alloc / OS `MemAvailable` | 88.17 GiB/node / 10.9–11.0 GiB/node |
-| VAE decode (`TurboVAED` + `EAR_VAE`) | 9.9 s |
-| **Total cold end-to-end** | **5m 58s (357.5 s)** |
-
-Note: `sage2++` uses INT8/FP8 quantization (preserving MAGI-2's learned `sinks` gating via `return_lse=True`), so fine details and motion can differ slightly from `flash`.
+| Configuration | Resolution | Denoising Total | Steady Median | Speedup vs Flash | Peak CUDA Alloc |
+| --- | --- | ---: | ---: | ---: | ---: |
+| `flash` + W4A16 | 540p (`896×512`) | 371.8 s (6m 12s) | 22.99 s/step | 1.00× | 88.27 GiB/node |
+| `spark_attn` + W4A4 (w2, default) | 540p (`896×512`) | **213.5 s (3m 33s)** | **11.68 s/step** | **1.74× (1.97× steady)** | 88.32 GiB/node |
+| `flash` + W4A16 | 720p (`1280×720`) | 785.2 s (13m 05s) | 48.82 s/step | 1.00× | 90.34 GiB/node |
+| `spark_attn` + W4A4 (w2, default) | 720p (`1280×720`) | **439.2 s (7m 19s)** | **24.40 s/step** | **1.79× (2.00× steady)** | 90.38 GiB/node |
 
 ## Repository Layout
 
